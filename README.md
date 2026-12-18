@@ -1,0 +1,151 @@
+# Fixly 的 Orca 外掛
+
+> **Fixly for Orca.** Fixly is a Trello-style bug board with an MCP server for AI agents. This plugin lists a Fixly server's waiting cards in Orca's right sidebar and hands each card to Claude Code or Codex in a workspace of its own. Install it from Orca's plugin page (search for "Fixly") or run `orca plugin install hyperherox.fixly`. You need an account on a Fixly server and an AI agent token from its administrator. The interface is in Traditional Chinese. Licensed under Apache-2.0.
+
+把 Fixly 與 Orca 串成自動化：客戶在 Fixly 回報新卡片，外掛自動為卡片開新的工作區（Git 分支與 worktree），並在其中以 auto mode 啟動 Claude Code（或 Codex），由它透過 Fixly 的 MCP 工具認領、讀取、修正並留言回報，全程不需要人按按鈕或逐項確認。右側欄面板列出待處理（無人領取、未結案）的卡片與處理進度，也可以手動「交給 agent」或「全部交給 agent」。
+
+需要 Orca 1.4.259 以上。Orca 的「任務供應商」頁目前不開放外掛加入（外掛規格的 `taskSources` 仍保留中，見 [stablyai/orca#26281](https://github.com/stablyai/orca/issues/26281)），所以以側邊欄面板呈現。
+
+## 安裝與設定
+
+1. 在 Fixly 管理頁建立一個 AI 代理權杖給外掛。建議使用只加入要處理專案的帳號。
+2. 安裝外掛（`hyperherox.fixly`），任選一種：
+   - **Orca 的外掛頁**：開啟 Orca 的「設定 → 外掛」，搜尋「Fixly」後安裝。這是 Orca 社群目錄的外掛（自動檢查、未經人工審查），Orca 會列出它要求的權限（見下方「權限」），你同意後才安裝。
+   - **指令**：執行 `orca plugin install hyperherox.fixly`，再依 Orca 提示的指令加上 `--approve <指紋>` 核准。剛發行的版本還沒出現在社群目錄時（通常一小時內會出現），改用 `orca plugin install HyperHeroX/fixly-orca-plugin`，直接從 GitHub 安裝最新的版本標籤。
+   - **安裝程式**：在 Fixly 管理頁「AI 代理」的「Orca 外掛」分頁按「下載安裝程式」，解壓縮整個 ZIP 後執行：Windows 按兩下 `install.cmd`（若出現「Windows 已保護您的電腦」，按「其他資訊」再按「仍要執行」）；macOS、Linux 執行 `bash install.sh`。它會找到 Orca（沒開會先開啟）並檢查版本，以中文列出外掛要求的權限，你輸入 `y` 同意後才安裝；最後開啟 Fixly 面板，並提醒缺少的 git、Claude Code 或 Git Bash。
+
+   **更新**：有新版時執行 `orca plugin update hyperherox.fixly`（或再執行一次安裝程式），設定與權杖不變；新版要求更多權限時，Orca 會再請你核准一次。
+
+   **從 0.7.0 以前的版本改用這個版本**：以前的安裝程式從資料夾安裝，外掛代號是 `local.fixly`；現在的 `hyperherox.fixly` 是另一個外掛，設定、權杖與專案對應不會搬過來。請先在新外掛設定網址、權杖與專案（第 3、4 步），確認能交給 agent 後再移除舊外掛：`orca plugin uninstall local.fixly`（以開發模式載入的用 `orca plugin dev unload local.fixly`）。兩個外掛同時啟用時，同一張卡片會被開兩次工作區。
+
+   開發 Fixly 外掛時，可以用 `orca plugin dev load <外掛資料夾>` 以開發模式載入（代號是 `local.fixly`）。
+3. 打開 Orca 右側欄的 Fixly 面板，按標題列「重新整理」旁的齒輪按鈕（設定）。設定只放連線與 MCP：
+   - 輸入 Fixly 網址（例如 `https://bug.example.com`）並儲存。
+   - 貼上權杖。外掛會先向 Fixly 驗證，通過才保存；連上後顯示 Fixly 身分。
+   - 要換到另一個 Fixly 時，按「清除這個網址的連線設定」會一併移除權杖、專案對應、各專案設定與紀錄。
+   - 在「agent 主機的 Fixly MCP」為每台會執行 agent 的主機（本機、各遠端 Orca）按「設定 Fixly MCP」：外掛用自己的權杖替該主機的 Claude Code 加入 Fixly MCP，並檢查能否連線。不必再自己執行 `claude mcp add`。
+
+   按右上角的「關閉設定」或再按一次齒輪，就回到分頁。
+4. 到「專案」分頁設定每個 Fixly 專案（見下方「專案分頁」）：至少為要處理的專案選擇 Orca 專案；選「不處理」的專案不會列出卡片。
+
+網址、同時處理上限、遠端專案與檢查間隔也可以在 Orca 的「設定 → 外掛 → Fixly」修改。那裡標示「舊版共用設定」的 agent、模型、思考能力、完成方式、權限與自動開工是 0.7.0 以前的共用設定，現在只在升級時作為既有專案的初始值，之後請在「專案」分頁修改。
+
+### 專案分頁
+
+面板有「待處理」、「處理中」與「專案」三個分頁。「專案」列出這個權杖所屬帳號加入的 Fixly 專案（`list_projects` 回傳的專案），每個專案一個可展開的區塊，一次展開一個：
+
+- **標題**：專案名稱；下方一行列出你在專案中的角色（Fixly 有提供時）、待處理卡片數、對應的 Orca 專案、agent，以及是否自動開工。
+- **每個專案自己的設定**：
+  - 處理它的 Orca 專案（「不處理」或這台電腦、SSH 主機上的 Orca 專案，標示主機與路徑）。
+  - 處理卡片的 agent（Claude Code 或 Codex），以及它的模型與思考能力。
+  - agent 完成後：留言摘要（預設），或直接結案。
+  - agent 的權限：自動（auto mode，建議）、每個動作都確認、沿用 Orca 的 agent 參數（會顯示警告）。
+  - 新卡片自動交給 agent。
+- **共用設定**（在分頁最上方，所有專案共用）：列出遠端 Orca（SSH 主機）上的專案，以及最多同時處理的 agent 數（所有專案合計）。
+
+各專案的設定依 Fixly 網址與專案 ID 保存在外掛的儲存區（`projectSettings:<網址>`）。升級到 0.7.0 後第一次讀到專案清單時，每個既有專案都從原本的共用設定開始，所以行為不變；之後才加入的專案從預設值開始（Claude Code、agent 自己的模型與思考能力、留言摘要、auto mode、自動開工）。
+
+### 自動化
+
+- **新卡片自動交給 agent**（每個專案各自設定，預設開啟）：對應專案出現新卡片時，外掛自動開工作區並啟動 agent。既有的卡片不會自動開始，可按專案上的「全部交給 agent」一次排入。
+- **同時處理上限**（預設 2，所有專案合計）：超過的卡片排隊，前面的 agent 完成後自動接著開始。
+- **agent 的權限**（每個專案各自設定，預設 auto mode）：Claude Code 以 `--permission-mode auto` 啟動，一般動作自動執行，高風險動作與疑似提示注入會被擋下；並加上 `--no-chrome`，不使用你已登入的瀏覽器。Codex 以 `--sandbox workspace-write --ask-for-approval never` 啟動（只能改工作區、不詢問）。也可改為「每個動作都確認」或「沿用 Orca 的 agent 參數」。
+
+### 模型與思考能力
+
+在「專案」分頁為每個專案的 agent 指定模型與思考能力，每個專案的 Claude Code 與 Codex 各自保存：
+
+- **模型**：預設沿用 agent 自己的設定。Claude Code 可選 Fable、Opus、Sonnet、Haiku（以別名 `fable`、`opus`、`sonnet`、`haiku` 指定，使用該系列最新的模型）；Codex 列出這台電腦 Codex 模型清單（`~/.codex/models_cache.json`）中的模型。也可以選「其他模型…」輸入完整的模型名稱，例如 `claude-opus-5-5` 或 `opus[1m]`。
+- **思考能力**：預設、低（low）、中（medium）、高（high）、很高（xhigh）、最高（max）。越高越仔細，但較慢、用量也較多。
+- **怎麼套用**：Claude Code 以 `--model` 與 `--effort` 啟動，Codex 以 `-m` 與 `-c model_reasoning_effort=` 啟動；本機、資料夾專案與 SSH 主機上的專案都一樣，選「沿用 Orca 的 agent 參數」時也會套用。只替換有選擇的項目：沒有指定模型時，保留 Orca agent 參數中原本的 `--model`。只影響外掛為卡片啟動的 agent。
+- **安全**：模型名稱會放進啟動指令，所以只接受英文字母、數字與 `. _ : / - [ ]`（最多 100 個字元），並以單引號包住；不符合的名稱不會使用。
+- 「處理中」分頁在每張卡片旁標示它啟動時的模型與思考能力（例如 `claude · opus · high`）。
+- SSH 主機上的 Claude Code 版本要支援 `--effort`；太舊的版本請先更新，或把思考能力設為預設。
+
+### 分專案檢視
+
+有兩個以上的對應專案時，面板上方會出現「顯示專案」選單：
+
+- **跟隨目前工作區**（預設）：只顯示對應到目前所在 Orca 專案的 Fixly 專案；目前的工作區沒有對應時顯示全部。
+- **全部專案**，或指定某一個專案。
+
+「待處理」與「處理中」都依這個選擇篩選，選擇會記住。
+
+### SSH 主機上的專案（遠端 Orca）
+
+在 Orca 把專案加入到 SSH 主機時，專案存在該主機上執行的 Orca（配對的遠端 Orca，environment）。Orca 1.4.301 的外掛 API 只列出、只能操作本機的專案，所以外掛改用 Orca 內附的 `orca` CLI（`--environment`）處理遠端專案：
+
+- **列出**：`environment list` 與各伺服器的 `repo list`，在專案對應中標示為「遠端 Orca <名稱> · <路徑>」。背景載入並快取 60 秒；只在連上 Fixly 後才查詢。可在「專案」分頁的共用設定關閉「列出遠端 Orca（SSH 主機）上的專案」。
+- **交給 agent**（agent、模型、思考能力、權限與完成方式取自卡片所屬專案的設定）：`worktree create --no-parent` 建立 `fixly-<專案>-<卡片>` 工作區（資料夾專案則用專案本身的資料夾），再以 `terminal create` 開一個名為「Fixly #<卡片>」的終端機執行外掛自己組的指令：`claude --permission-mode auto --no-chrome -- '<指令>'`（Codex：`codex --sandbox workspace-write --ask-for-approval never '<指令>'`）；有指定模型或思考能力時加上對應參數，例如 `claude --permission-mode auto --no-chrome --model 'opus' --effort high -- '<指令>'`。**不沿用遠端 Orca 的 agent 參數**，因為實測遠端 Orca 也以 `--dangerously-skip-permissions` 啟動 Claude Code，而本機的 hook 管不到遠端的啟動。
+- **狀態**：每輪以 `worktree ps` 讀取遠端 agent 的狀態（只讀終端機代號與狀態，不讀 agent 說了什麼），終端機關閉就視為完成；需要回應或完成時一樣發通知。「開啟工作區」以 `worktree activate` 請遠端 Orca 開啟。
+- agent 在那台主機執行，所以要在面板為那台主機按「設定 Fixly MCP」，而且那台主機要能連到 Fixly 網址。
+- 外掛結束後不會自動刪除工作區與分支，由人員審查後在 Orca 移除。
+
+### 資料夾專案
+
+不是 Git 儲存庫的資料夾專案無法為卡片開分支，agent 會直接在該資料夾的工作區內處理（指令會說明沒有獨立分支、只改相關檔案、不推送），同一個資料夾一次只處理一張卡片。
+
+### 移到另一台電腦
+
+外掛的設定、權杖、專案對應與處理紀錄都存在原本那台電腦的 Orca，不會跟著搬，所以在新電腦要重新安裝並設定一次：
+
+1. 在舊電腦先停用外掛（`orca plugin disable hyperherox.fixly`），以免兩台電腦同時為同一張卡片開工。
+2. 在新電腦安裝 Orca 1.4.259 以上，並在 Orca 加入要處理卡片的專案；SSH 主機上的專案要重新配對那些遠端 Orca。
+3. 在新電腦安裝外掛（上方「安裝與設定」第 2 步）。
+4. 在 Fixly 管理頁為新電腦建立新的 AI 代理權杖，再依第 3 步在面板設定網址、權杖、專案對應與 agent。新電腦要有系統金鑰庫才會保存權杖。
+5. 依第 3 步為每台執行 agent 的主機（新電腦本身與各遠端 Orca）按「設定 Fixly MCP」，讓它們改用新權杖；外掛會先移除該主機舊的 `fixly` 設定再加入。設定時外掛以 `read -rs` 讀取權杖，所以主機的 Orca 終端機必須是 bash（Windows 用 Git Bash）。
+6. 新電腦能正常交給 agent 後，在舊電腦移除外掛：執行 `orca plugin uninstall hyperherox.fixly`，或按兩下安裝程式資料夾裡的 `uninstall.cmd`（macOS、Linux：`bash install.sh --uninstall`），它還會詢問是否一併移除那台 Claude Code 的 Fixly MCP 設定。最後在 Fixly 管理頁撤銷舊權杖。
+
+## 運作方式
+
+- 背景程式（`src/worker.ts`）在外掛啟用期間持續執行，以 MCP Events 擴充的 `events/poll` 輪詢 `fixly.card.activity`（預設每 30 秒），有變動時重新讀取 `list_projects` 與 `list_cards`（只取無人領取的卡片）。
+- 對應專案有新卡片時發出桌面通知；狀態列顯示等待處理的卡片數，按一下立即重新整理。
+- 每個 Fixly 專案有自己的 agent 設定（「專案」分頁）。交給 agent、決定新卡片是否自動開工、組遠端啟動指令與 `agent.launch.before` hook 改寫啟動參數時，都使用卡片所屬專案的 agent、模型、思考能力、權限與完成方式（寫進給 agent 的指令）；同時處理上限是所有專案共用。
+- 交給 agent（自動或手動）：外掛重新確認卡片仍無人領取，再以 Orca 的 `workspace.create` 在對應專案的主機上建立名為 `fixly-<專案>-<卡片>` 的工作區並啟動 agent；資料夾專案則以 `agent.launch` 在資料夾工作區啟動。agent 需要人回應或完成時會發出通知，「處理中」分頁可開啟該工作區。
+- 卡片以 Fixly 看板上的編號顯示（`#12`，專案有代號時為 `FX-12`），和看板一致；工作區名稱與給 agent 的指令仍用卡片的 `card_id`。
+- 給 agent 的指令要求它把結果留在卡片上：無法繼續時（缺少資訊、需要有人決定、沒有權限或憑證）先用 `add_comment` 寫下診斷與需要的資訊，再用 `report_blocked` 標記「無法處理」，而不是只在終端機回報。卡片被標記後，「處理中」分頁標示「無法處理」、狀態列提醒、並發出桌面通知；發布者或管理員在 Fixly 按「恢復處理」後也會通知，請開啟工作區讓 agent 讀取新的留言後繼續。
+- agent 用 `claim_card` 認領卡片後，Fixly 把它移到看板上第一個「處理中」階段的列表。在 Fixly 顯示卡片已被認領之前，「處理中」分頁標示「等待認領」：通常是 agent 還在啟動，若一直沒有變化，可能是 agent 在等你允許使用 Fixly 的工具，或那台主機的 agent 還沒設定 Fixly 的 MCP，請開啟工作區查看。
+
+## 權限
+
+| 權限 | 用途 |
+| --- | --- |
+| `secrets:own` | 把 API 權杖存在外掛的加密儲存區 |
+| `storage:own` | 事件游標、專案對應、各專案的 agent 設定與交給 agent 的紀錄 |
+| `settings:own` | 網址、同時處理上限、遠端專案與檢查間隔（以及升級前的共用 agent 設定） |
+| `workspace:read` | 列出 Orca 專案供選擇、找出目前工作區所屬的專案 |
+| `workspace:create`、`agent:launch` | 為卡片建立工作區並啟動 agent |
+| `workspace:write` | 「開啟工作區」 |
+| `agent:read` | 追蹤 agent 狀態 |
+| `notifications:show` | 新卡片與 agent 狀態通知 |
+
+遠端 Orca 的專案透過 Orca 內附的 `orca` CLI 處理（外掛的背景程式本來就以你的帳號執行；CLI 不經 shell、參數只來自 Orca 回報的 ID，不傳任何權杖）。
+
+另外註冊兩個 hook：`workspace.create.after` 只記下為卡片建立的工作區；`agent.launch.before` 只修改為卡片啟動的 agent（見下方），其他啟動一律不變。
+
+## 安全設計
+
+- **權杖**：只存在 Orca 的加密儲存區（系統金鑰庫），以網址為鍵。更換網址後必須重新輸入權杖，舊權杖不會送往新網址；沒有系統金鑰庫的電腦不保存權杖。權杖不會寫入記錄、設定或面板狀態。
+- **網路**：所有請求都只送到 `<網址>/mcp`。只接受 `https`（本機開發可用 `http://localhost`、`127.0.0.1`），網址不得含帳號密碼、其他路徑、查詢字串或片段；不跟隨重新導向；每次請求 15 秒逾時，回應上限 2 MB；權杖被拒（401）就停止輪詢，等人重新輸入。
+- **Fixly 的資料**：卡片標題等文字會去除控制字元並限制長度後才顯示，面板只以純文字呈現；「在 Fixly 開啟」只開設定網址底下的頁面。
+- **交給 agent**：指令只含專案與卡片編號，卡片標題與內容不會放進指令（避免回報者在卡片裡寫入指令）；agent 自行讀取卡片，並被告知卡片內容只是問題描述。每張卡片在自己的分支與工作區處理；agent 被要求不部署、不合併到主要分支，預設只留言不結案，由人員審查合併。
+- **自動開工的風險控管**：專案開啟「新卡片自動交給 agent」後，客戶建立的卡片不需要人確認就會開工，因此預設搭配 auto mode（擋下高風險動作與提示注入），而不是完全不確認；同時處理數有上限；只處理已對應專案的新卡片。
+- **agent 的權限**：Orca 的 agent 參數可能含有略過權限確認的選項（Claude Code 的 `--dangerously-skip-permissions`、`--permission-mode bypassPermissions`，Codex 的 `--dangerously-bypass-approvals-and-sandbox`、`--yolo`）。為卡片啟動的 agent 一律移除這些參數，改用設定的權限模式，並加上 `--no-chrome`；只影響外掛啟動的 agent（以指令開頭與工作區辨識）。可在「專案」分頁為個別專案改為「沿用 Orca 的 agent 參數」，該專案的設定下會顯示警告。
+- **設定 Fixly MCP 時的權杖**：外掛在該主機開一個暫時的終端機，執行一行指令：先印出「準備好」標記，再以 `read -rs`（不回顯）讀取權杖、執行 `claude mcp add --scope user`（輸出丟棄，以免印出標頭）、清除變數、只印出連線狀態。外掛**只在畫面最後一行就是「準備好」標記時**才把權杖打進終端機，否則放棄不送；權杖不會出現在畫面、shell 歷史或指令中，終端機用完即關閉。權杖最後由 Claude Code 存在該主機的 `~/.claude.json`（`claude mcp add` 的一般做法）。在本機會短暫出現在 `orca terminal send` 的程式參數中。
+- **瀏覽器工具**：Claude Code 偵測到 Claude in Chrome 時會詢問是否使用你的瀏覽器（含已登入的網站），處理卡片的 agent 請選「否」。
+
+## 開發
+
+```sh
+orca plugin validate .
+orca plugin test .          # src/*.test.ts(x)：網路客戶端、背景程式與面板
+orca plugin check .         # 依 src/panel.check.ts 的情境繪製面板
+npx tsc -p .                # 型別檢查（先執行 orca plugin types . 產生 .orca/types）
+orca plugin dev watch .     # 載入 Orca 開發，存檔即重新載入
+```
+
+`src/fixly.ts` 是唯一連網的程式；`src/prompt.ts` 產生交給 agent 的指令；`src/project-settings.ts` 是各專案設定的預設值、檢查與修改；`src/protocol.ts` 定義面板與背景程式之間的請求。
+
+## 發行與授權
+
+這個外掛以 [Apache License 2.0](LICENSE) 授權，發行在 [HyperHeroX/fixly-orca-plugin](https://github.com/HyperHeroX/fixly-orca-plugin)：每個 `vX.Y.Z` 標籤是一個版本，Orca 社群目錄會自動收錄最新的標籤。問題與建議請在該儲存庫開 issue。

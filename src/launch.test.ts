@@ -1,0 +1,101 @@
+import { assert, test } from 'orca/testing'
+import { remoteAgentCommand, shellQuote, validModel, withAgentChoice, withoutPermissionBypass, withPermissionMode } from './launch.ts'
+
+const PROMPT = "'請處理 Fixly 卡片 card_id 4（專案 1）：https://fixly.test/projects/1/bugs/4'"
+
+test('removes Claude Code’s permission bypass, quoted or not', () => {
+  assert.equal(
+    withoutPermissionBypass(`claude --plugin-dir 'C:\\x' '--dangerously-skip-permissions' '--' ${PROMPT}`),
+    `claude --plugin-dir 'C:\\x'  '--' ${PROMPT}`
+  )
+  assert.equal(withoutPermissionBypass(`claude --dangerously-skip-permissions -- ${PROMPT}`), `claude  -- ${PROMPT}`)
+  assert.equal(withoutPermissionBypass(`claude --permission-mode bypassPermissions -- ${PROMPT}`), `claude  -- ${PROMPT}`)
+  assert.equal(withoutPermissionBypass(`claude "--permission-mode=bypassPermissions" -- ${PROMPT}`), `claude  -- ${PROMPT}`)
+})
+
+test('removes Codex’s approval and sandbox bypass', () => {
+  assert.equal(withoutPermissionBypass(`codex --dangerously-bypass-approvals-and-sandbox ${PROMPT}`), `codex  ${PROMPT}`)
+  assert.equal(withoutPermissionBypass(`codex '--yolo' ${PROMPT}`), `codex  ${PROMPT}`)
+})
+
+test('leaves other arguments and look-alike words alone', () => {
+  const kept = `claude --permission-mode acceptEdits --model opus --dangerously-skip-permissions-later -- ${PROMPT}`
+  assert.equal(withoutPermissionBypass(kept), kept)
+  assert.equal(withoutPermissionBypass(`claude -- 'mention --yolo in text'`), `claude -- 'mention --yolo in text'`)
+})
+
+test('quotes a prompt as one shell word, whatever it contains', () => {
+  assert.equal(shellQuote("it's"), "'it'\\''s'")
+  assert.equal(shellQuote('$HOME `x`'), "'$HOME `x`'")
+  assert.equal(remoteAgentCommand('claude', 'a', 'auto'), "claude --permission-mode auto --no-chrome -- 'a'")
+  assert.equal(remoteAgentCommand('claude', 'a', 'manual'), "claude --permission-mode manual --no-chrome -- 'a'")
+  assert.equal(remoteAgentCommand('claude', 'a', 'inherit'), "claude -- 'a'")
+  assert.equal(remoteAgentCommand('codex', 'a', 'auto'), "codex --sandbox workspace-write --ask-for-approval never 'a'")
+  assert.equal(remoteAgentCommand('codex', 'a', 'manual'), "codex --sandbox workspace-write --ask-for-approval on-request 'a'")
+})
+
+test('sets the chosen permission mode on a launch, replacing bypass and other modes', () => {
+  assert.equal(
+    withPermissionMode(`claude --plugin-dir 'C:/x' '--dangerously-skip-permissions' '--' ${PROMPT}`, 'claude', 'auto'),
+    `claude --permission-mode auto --no-chrome --plugin-dir 'C:/x'  '--' ${PROMPT}`
+  )
+  assert.equal(
+    withPermissionMode(`claude --chrome --permission-mode acceptEdits -- ${PROMPT}`, 'claude', 'manual'),
+    `claude --permission-mode manual --no-chrome   -- ${PROMPT}`
+  )
+  assert.equal(
+    withPermissionMode(`codex --yolo --sandbox danger-full-access ${PROMPT}`, 'codex', 'auto'),
+    `codex --sandbox workspace-write --ask-for-approval never   ${PROMPT}`
+  )
+  // An unknown agent only loses its bypass flags.
+  assert.equal(withPermissionMode('gemini --yolo', 'gemini', 'auto'), 'gemini ')
+})
+
+test('takes the agent from the program being started', () => {
+  assert.equal(withPermissionMode('codex --yolo', 'claude', 'auto'), 'codex --sandbox workspace-write --ask-for-approval never ')
+  assert.equal(
+    withPermissionMode("'C:/Program Files/Claude/claude.exe' --dangerously-skip-permissions", 'codex', 'auto'),
+    "'C:/Program Files/Claude/claude.exe' --permission-mode auto --no-chrome "
+  )
+})
+
+test('accepts model names, not shell syntax', () => {
+  for (const model of ['opus', 'claude-opus-5-5', 'opus[1m]', 'gpt-6.3-astra', 'openrouter/qwen:free']) assert.ok(validModel(model), model)
+  for (const model of ['', '-m', 'opus x', "opus'", 'a;b', '$(id)', 'a`b`', 'x'.repeat(101)]) assert.ok(!validModel(model), model)
+})
+
+test('starts Claude Code with the chosen model and effort, replacing Orca’s', () => {
+  assert.equal(
+    withAgentChoice(`claude --model sonnet --effort low --plugin-dir 'C:/x' '--' ${PROMPT}`, 'claude', { model: 'opus', effort: 'xhigh' }),
+    `claude --model 'opus' --effort xhigh   --plugin-dir 'C:/x' '--' ${PROMPT}`
+  )
+  // Only what was chosen changes.
+  assert.equal(
+    withAgentChoice(`claude --model sonnet -- ${PROMPT}`, 'claude', { model: '', effort: 'high' }),
+    `claude --effort high --model sonnet -- ${PROMPT}`
+  )
+  assert.equal(withAgentChoice(`claude -- ${PROMPT}`, 'claude', { model: '', effort: '' }), `claude -- ${PROMPT}`)
+  // A model or effort inside the prompt is never touched.
+  assert.equal(withAgentChoice("claude -- '--model haiku'", 'claude', { model: 'opus', effort: '' }), "claude --model 'opus' -- '--model haiku'")
+  // An invalid model is ignored rather than passed to the shell.
+  assert.equal(withAgentChoice(`claude -- ${PROMPT}`, 'claude', { model: 'a;b', effort: '' }), `claude -- ${PROMPT}`)
+})
+
+test('starts Codex with -m and model_reasoning_effort', () => {
+  assert.equal(
+    withAgentChoice(`codex -m gpt-5 -c model_reasoning_effort=low ${PROMPT}`, 'codex', { model: 'gpt-6.3-astra', effort: 'max' }),
+    `codex -m 'gpt-6.3-astra' -c model_reasoning_effort=max   ${PROMPT}`
+  )
+  assert.equal(
+    remoteAgentCommand('codex', 'a', 'auto', { model: 'gpt-6-luna', effort: 'high' }),
+    "codex --sandbox workspace-write --ask-for-approval never -m 'gpt-6-luna' -c model_reasoning_effort=high 'a'"
+  )
+  assert.equal(
+    remoteAgentCommand('claude', 'a', 'inherit', { model: 'opus', effort: 'medium' }),
+    "claude --model 'opus' --effort medium -- 'a'"
+  )
+  assert.equal(
+    remoteAgentCommand('claude', 'a', 'auto', { model: 'fable', effort: '' }),
+    "claude --permission-mode auto --no-chrome --model 'fable' -- 'a'"
+  )
+})

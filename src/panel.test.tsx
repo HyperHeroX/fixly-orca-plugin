@@ -1,0 +1,402 @@
+// `orca plugin test .` runs this in Node with the same runtime and checks Orca uses.
+import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import * as panel from './panel.tsx'
+import { sampleSettings, sampleState } from './fixtures.ts'
+import type { ProjectSettingsChange } from './protocol.ts'
+
+const ORIGIN = 'https://fixly.test'
+
+let view: TestPanel | undefined
+afterEach(async () => {
+  await view?.unmount()
+  view = undefined
+})
+
+test('lists waiting cards and hands one to the agent on a press', async () => {
+  const asked: unknown[] = []
+  let current = sampleState()
+  const host = mockHost({
+    requests: {
+      'fixly.state': () => current,
+      'fixly.start': (input) => {
+        asked.push(input)
+        current = sampleState({
+          projects: [{ ...current.projects[0], cards: [] }, current.projects[1]],
+          runs: [
+            {
+              projectId: 1,
+              cardId: 4,
+              key: '#3',
+              claimed: false,
+              blocked: false,
+              title: '手機版按鈕太小',
+              workspaceId: 'ws-1',
+              agent: 'claude',
+              choice: null,
+              state: 'working',
+              isolation: 'worktree',
+              remote: false,
+              startedAt: 1_765_000_000_000,
+              url: `${ORIGIN}/projects/1/bugs/4`
+            }
+          ]
+        })
+        return { ok: true, message: null, state: current }
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: '手機版按鈕太小' }))
+  assert.ok(view.find({ text: /有 1 個 Fixly 專案還沒指定 Orca 專案/ }))
+
+  await view.press({ role: 'button', text: '交給 agent' })
+  assert.deepEqual(asked, [{ projectId: 1, cardId: 4 }])
+  assert.equal(view.valueOf({ label: 'Fixly' }), 'runs')
+  // Started, but Fixly does not show the card as claimed yet.
+  assert.ok(view.find({ text: '等待認領' }))
+  assert.ok(view.find({ text: /agent 還沒在 Fixly 認領這張卡片/ }))
+  assert.ok(view.find({ text: /^#3 · claude/ }))
+  assert.ok(view.find({ text: /已為卡片 #3 建立工作區/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('shows a run as 處理中 once the card is claimed in Fixly', async () => {
+  const run = {
+    projectId: 1,
+    cardId: 4,
+    key: 'FX-3',
+    claimed: true,
+    blocked: false,
+    title: '手機版按鈕太小',
+    workspaceId: 'ws-1',
+    agent: 'claude',
+    choice: 'opus · high',
+    state: 'working' as const,
+    isolation: 'worktree' as const,
+    remote: false,
+    startedAt: 1_765_000_000_000,
+    url: `${ORIGIN}/projects/1/bugs/4`
+  }
+  const host = mockHost({ requests: { 'fixly.state': () => sampleState({ runs: [run] }) } })
+  view = await mount(panel, { host })
+  await view.select({ label: 'Fixly' }, 'runs')
+  assert.ok(view.find({ text: '處理中' }))
+  assert.ok(view.find({ text: /^FX-3 · claude · opus · high/ }))
+  assert.equal(view.find({ text: '等待認領' }), null)
+  assert.equal(view.find({ text: /agent 還沒在 Fixly 認領/ }), null)
+  assert.deepEqual(view.errors, [])
+})
+
+test('shows a run whose card is marked 無法處理, whatever the agent is doing', async () => {
+  const run = {
+    projectId: 1,
+    cardId: 4,
+    key: '#3',
+    claimed: true,
+    blocked: true,
+    title: '手機版按鈕太小',
+    workspaceId: 'ws-1',
+    agent: 'claude',
+    choice: null,
+    state: 'done' as const,
+    isolation: 'worktree' as const,
+    remote: false,
+    startedAt: 1_765_000_000_000,
+    url: `${ORIGIN}/projects/1/bugs/4`
+  }
+  const host = mockHost({ requests: { 'fixly.state': () => sampleState({ runs: [run] }) } })
+  view = await mount(panel, { host })
+  await view.select({ label: 'Fixly' }, 'runs')
+  assert.ok(view.find({ text: '無法處理' }))
+  assert.ok(view.find({ text: /在 Fixly 按「恢復處理」/ }))
+  assert.equal(view.find({ text: '已完成' }), null)
+  assert.deepEqual(view.errors, [])
+})
+
+test('opens only pages of the configured Fixly site', async () => {
+  const foreign = sampleState()
+  foreign.projects[0].cards[0].url = 'https://evil.test/projects/1/bugs/4'
+  const host = mockHost({ requests: { 'fixly.state': () => foreign } })
+  view = await mount(panel, { host })
+  await view.press({ role: 'button', text: '在 Fixly 開啟' })
+  assert.equal(host.calls.filter((call) => call.method === 'shell.openExternal').length, 0)
+  await view.unmount()
+
+  const host2 = mockHost({ requests: { 'fixly.state': () => sampleState() } })
+  view = await mount(panel, { host: host2 })
+  await view.press({ role: 'button', text: '在 Fixly 開啟' })
+  assert.deepEqual(
+    host2.calls.filter((call) => call.method === 'shell.openExternal').map((call) => call.params),
+    [{ url: `${ORIGIN}/projects/1/bugs/4` }]
+  )
+})
+
+test('takes the token in a password field and never keeps it in the panel', async () => {
+  const tokens: unknown[] = []
+  let current = sampleState({ hasToken: false, connection: { state: 'unconfigured', message: '請輸入 Fixly 的 API 權杖。', login: null, checkedAt: 1 } })
+  const host = mockHost({
+    requests: {
+      'fixly.state': () => current,
+      'fixly.setToken': (input) => {
+        tokens.push(input)
+        current = sampleState()
+        return { ok: true, message: null, state: current }
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  await view.press({ role: 'button', label: '設定' })
+  const field = view.find({ label: 'API 權杖', type: 'Input' })
+  assert.equal(field?.props.type, 'password')
+  const token = `fixly_${'cd'.repeat(32)}`
+  await view.type({ label: 'API 權杖', type: 'Input' }, token, { submit: true })
+  assert.deepEqual(tokens, [{ token }])
+  assert.ok(view.find({ text: '已設定' }))
+  assert.ok(!JSON.stringify(view.persisted).includes(token))
+  assert.deepEqual(view.errors, [])
+})
+
+function twoProjects() {
+  const base = sampleState()
+  return sampleState({
+    projects: [
+      base.projects[0],
+      {
+        projectId: 3,
+        name: 'ShopWeb',
+        role: 'PM',
+        settings: sampleSettings({
+          agent: 'codex',
+          choices: { claude: { model: '', effort: '' }, codex: { model: 'gpt-6-luna', effort: 'high' } },
+          autoStart: false
+        }),
+        orcaProjectKey: 'ssh:dev|repo-9',
+        orcaProjectLabel: 'ShopWeb（SSH · /srv/repos/ShopWeb）',
+        orcaProjectMissing: false,
+        cards: [{ id: 30, key: 'IL-0', title: '匯入失敗', listName: '開啟', created: null, comments: 0, attachments: 0, url: `${ORIGIN}/projects/3/bugs/30`, queued: false }]
+      }
+    ]
+  })
+}
+
+test('follows the focused workspace’s project, or shows all or one project', async () => {
+  const asked: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'fixly.state': () => twoProjects(),
+      'fixly.focus': (input) => {
+        asked.push(input)
+        return { projectIds: [3], label: 'ShopWeb（SSH · /srv/repos/ShopWeb）' }
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  await view.emit('workspace.changed', {
+    context: { workspaceId: 'identity:wt2:ssh:abc', branch: 'main', displayName: 'main', terminals: [] }
+  })
+  assert.deepEqual(asked, [{ workspaceId: 'identity:wt2:ssh:abc' }])
+  assert.equal(view.valueOf({ label: '顯示專案' }), 'auto')
+  assert.ok(view.find({ text: '匯入失敗' }))
+  assert.equal(view.find({ text: '手機版按鈕太小' }), null)
+
+  await view.select({ label: '顯示專案' }, 'all')
+  assert.ok(view.find({ text: '匯入失敗' }))
+  assert.ok(view.find({ text: '手機版按鈕太小' }))
+
+  await view.select({ label: '顯示專案' }, '1')
+  assert.equal(view.find({ text: '匯入失敗' }), null)
+  assert.ok(view.find({ text: '手機版按鈕太小' }))
+  assert.equal(view.persisted.plugin.view, '1')
+  assert.deepEqual(view.errors, [])
+})
+
+test('shows every project when the focused workspace has none mapped', async () => {
+  const host = mockHost({
+    requests: {
+      'fixly.state': () => twoProjects(),
+      'fixly.focus': () => ({ projectIds: [], label: 'CoWork' })
+    }
+  })
+  view = await mount(panel, { host })
+  await view.emit('workspace.changed', { context: { workspaceId: 'ws-cowork', branch: 'main', displayName: 'main', terminals: [] } })
+  assert.ok(view.find({ text: /目前工作區（CoWork）沒有對應的 Fixly 專案/ }))
+  assert.ok(view.find({ text: '匯入失敗' }))
+  assert.ok(view.find({ text: '手機版按鈕太小' }))
+})
+
+test('offers projects on SSH hosts in the mapping and keeps a missing one visible', async () => {
+  const state = sampleState()
+  state.projects[0] = { ...state.projects[0], orcaProjectKey: 'ssh:gone|repo-7', orcaProjectLabel: 'old（SSH · /srv/old）', orcaProjectMissing: true }
+  const mapped: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'fixly.state': () => state,
+      'fixly.mapProject': (input) => {
+        mapped.push(input)
+        return { ok: true, message: null, state }
+      },
+      'fixly.focus': () => ({ projectIds: [], label: null })
+    }
+  })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: /主機可能未連線/ }))
+  assert.ok(view.summary().includes('Callout warning "找不到對應的 Orca 專案"'))
+  assert.equal(view.find({ role: 'button', text: '交給 agent' })?.props.disabled, true)
+  await view.select({ label: 'Fixly' }, 'projects')
+  assert.equal(view.valueOf({ label: '處理它的 Orca 專案' }), 'ssh:gone|repo-7')
+  await view.select({ label: '處理它的 Orca 專案' }, 'ssh:dev|repo-9')
+  assert.deepEqual(mapped, [{ projectId: 1, orcaProjectKey: 'ssh:dev|repo-9' }])
+  assert.deepEqual(view.errors, [])
+})
+
+/** A host whose worker applies each project settings change to the state, as the real worker does. */
+function settingsHost(start = sampleState()) {
+  let current = start
+  const changes: { projectId: number; change: ProjectSettingsChange }[] = []
+  const host = mockHost({
+    requests: {
+      'fixly.state': () => current,
+      'fixly.projectSettings': (input) => {
+        changes.push(input)
+        const { projectId, change } = input
+        current = {
+          ...current,
+          projects: current.projects.map((project) => {
+            if (project.projectId !== projectId) return project
+            const settings = { ...project.settings, choices: { ...project.settings.choices } }
+            if (change.agent) settings.agent = change.agent
+            if (change.finish) settings.finish = change.finish
+            if (change.permissions) settings.permissions = change.permissions
+            if (change.autoStart !== undefined) settings.autoStart = change.autoStart
+            if (change.choice) {
+              const before = settings.choices[change.choice.agent]
+              settings.choices[change.choice.agent] = {
+                model: change.choice.model ?? before.model,
+                effort: change.choice.effort ?? before.effort
+              }
+            }
+            return { ...project, settings }
+          })
+        }
+        return { ok: true, message: null, state: current }
+      }
+    }
+  })
+  return { host, changes }
+}
+
+test('picks the model and reasoning effort of each project’s agent', async () => {
+  const { host, changes } = settingsHost()
+  view = await mount(panel, { host })
+  await view.select({ label: 'Fixly' }, 'projects')
+  assert.equal(view.valueOf({ label: 'Claude Code 的模型' }), '__default')
+  assert.equal(view.valueOf({ label: 'Claude Code 的思考能力' }), '__default')
+  await view.select({ label: 'Claude Code 的模型' }, 'opus')
+  await view.select({ label: 'Claude Code 的思考能力' }, 'xhigh')
+  await view.select({ label: 'Claude Code 的思考能力' }, '__default')
+  assert.deepEqual(changes, [
+    { projectId: 1, change: { choice: { agent: 'claude', model: 'opus' } } },
+    { projectId: 1, change: { choice: { agent: 'claude', effort: 'xhigh' } } },
+    { projectId: 1, change: { choice: { agent: 'claude', effort: '' } } }
+  ])
+  assert.equal(view.valueOf({ label: 'Claude Code 的模型' }), 'opus')
+
+  // Another model by name; a name a shell could misread is refused before it reaches the worker.
+  await view.select({ label: 'Claude Code 的模型' }, '__other')
+  await view.type({ label: '模型名稱' }, 'opus; rm -rf ~', { submit: true })
+  assert.ok(view.find({ text: /模型名稱只能使用英文字母/ }))
+  assert.equal(changes.length, 3)
+  await view.type({ label: '模型名稱' }, 'claude-opus-5-5[1m]', { replace: true, submit: true })
+  assert.deepEqual(changes[3], { projectId: 1, change: { choice: { agent: 'claude', model: 'claude-opus-5-5[1m]' } } })
+
+  // Codex lists the models from its own cache.
+  await view.select({ label: '處理卡片的 agent' }, 'codex')
+  assert.deepEqual(changes[4], { projectId: 1, change: { agent: 'codex' } })
+  assert.equal(view.valueOf({ label: 'Codex 的模型' }), '__default')
+  assert.equal(view.find({ label: 'Claude Code 的模型' }), null)
+  await view.select({ label: 'Codex 的模型' }, 'gpt-6-luna')
+  assert.deepEqual(changes[5], { projectId: 1, change: { choice: { agent: 'codex', model: 'gpt-6-luna' } } })
+  assert.deepEqual(view.errors, [])
+})
+
+test('the gear button opens the connection settings in place of the tabs, and closes them', async () => {
+  view = await mount(panel, { host: mockHost({ requests: { 'fixly.state': () => sampleState() } }) })
+  assert.ok(view.find({ label: 'Fixly', type: 'Tabs' }))
+  assert.equal(view.find({ label: 'Fixly 網址', type: 'Input' }), null)
+
+  await view.press({ role: 'button', label: '設定' })
+  assert.equal(view.find({ label: 'Fixly', type: 'Tabs' }), null)
+  assert.ok(view.find({ label: 'Fixly 網址', type: 'Input' }))
+  assert.ok(view.find({ text: '已設定' }))
+  assert.ok(view.find({ text: '已連線，Fixly 身分：agent@example.com' }))
+  assert.ok(view.find({ text: '清除這個網址的連線設定' }))
+  assert.ok(view.find({ text: 'agent 主機的 Fixly MCP' }))
+  assert.ok(view.find({ text: '遠端 Orca build-box' }))
+  // Only the connection and MCP: project and agent settings live in the 專案 tab.
+  assert.equal(view.find({ label: '處理卡片的 agent' }), null)
+  assert.equal(view.find({ label: '處理它的 Orca 專案' }), null)
+  assert.equal(view.find({ label: '最多同時處理的 agent 數' }), null)
+
+  await view.press({ role: 'button', label: '關閉設定' })
+  assert.ok(view.find({ label: 'Fixly', type: 'Tabs' }))
+  assert.equal(view.valueOf({ label: 'Fixly' }), 'queue')
+
+  // Pressing the gear again closes it too.
+  await view.press({ role: 'button', label: '設定' })
+  assert.equal(view.persisted.plugin.settingsOpen, true)
+  await view.press({ role: 'button', label: '設定' })
+  assert.ok(view.find({ label: 'Fixly', type: 'Tabs' }))
+  assert.equal(view.persisted.plugin.settingsOpen, false)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('a tab saved as 設定 by an older version shows 待處理', async () => {
+  view = await mount(panel, {
+    host: mockHost({ requests: { 'fixly.state': () => sampleState() } }),
+    persisted: { plugin: { tab: 'settings' } }
+  })
+  assert.equal(view.valueOf({ label: 'Fixly' }), 'queue')
+  assert.ok(view.find({ text: '手機版按鈕太小' }))
+  await view.select({ label: 'Fixly' }, 'projects')
+  assert.equal(view.persisted.plugin.tab, 'projects')
+  assert.deepEqual(view.errors, [])
+})
+
+test('lists each Fixly project with its role, cards and own settings in the 專案 tab', async () => {
+  const { host, changes } = settingsHost(twoProjects())
+  view = await mount(panel, { host })
+  await view.select({ label: 'Fixly' }, 'projects')
+  // Shared settings at the top.
+  assert.equal(view.valueOf({ label: '列出遠端 Orca（SSH 主機）上的專案' }), true)
+  assert.equal(view.valueOf({ label: '最多同時處理的 agent 數' }), '2')
+  // One collapsible per project; the first is open.
+  const first = view.find({ type: 'Collapsible', label: 'Fixly Web' }) ?? view.findAll({ type: 'Collapsible' })[0]
+  assert.equal(first?.props.title, 'Fixly Web')
+  assert.equal(first?.props.description, '開發者 · 1 張待處理 · fixly-web · Claude Code · 自動開工')
+  const second = view.findAll({ type: 'Collapsible' })[1]
+  assert.equal(second?.props.title, 'ShopWeb')
+  assert.equal(second?.props.description, 'PM · 1 張待處理 · ShopWeb（SSH · /srv/repos/ShopWeb） · Codex')
+  assert.equal(view.valueOf({ label: '處理卡片的 agent' }), 'claude')
+  assert.equal(view.valueOf({ label: '新卡片自動交給 agent' }), true)
+
+  // Opening the second shows its own settings, and closes the first.
+  await view.toggle(second!)
+  assert.equal(view.persisted.plugin.openProject, 3)
+  assert.equal(view.valueOf({ label: '處理卡片的 agent' }), 'codex')
+  assert.equal(view.valueOf({ label: 'Codex 的模型' }), 'gpt-6-luna')
+  assert.equal(view.valueOf({ label: 'Codex 的思考能力' }), 'high')
+  assert.equal(view.valueOf({ label: '新卡片自動交給 agent' }), false)
+  await view.select({ label: 'agent 的權限' }, 'inherit')
+  assert.ok(view.summary().includes('Callout warning "agent 可能不經確認就執行指令"'))
+  await view.toggle({ label: '新卡片自動交給 agent' })
+  await view.select({ label: 'agent 完成後' }, 'resolve')
+  assert.deepEqual(changes, [
+    { projectId: 3, change: { permissions: 'inherit' } },
+    { projectId: 3, change: { autoStart: true } },
+    { projectId: 3, change: { finish: 'resolve' } }
+  ])
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})

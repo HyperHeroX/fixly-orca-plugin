@@ -1,0 +1,119 @@
+// Per-project agent settings: which agent works on a Fixly project's cards,
+// with what model, effort and permissions, how it finishes, and whether new
+// cards start by themselves. Kept in the plugin's storage per Fixly server and
+// project id; anything read back is checked again before use.
+import { validEffort, validModel, type AgentChoice, type PermissionMode } from './launch.ts'
+import type { Finish } from './prompt.ts'
+import type { AgentName, ProjectSettings, ProjectSettingsChange } from './protocol.ts'
+
+/** What a project starts with when nothing was chosen for it: the same as the plugin's defaults before 0.7.0. */
+export function defaultProjectSettings(): ProjectSettings {
+  return {
+    agent: 'claude',
+    choices: { claude: { model: '', effort: '' }, codex: { model: '', effort: '' } },
+    finish: 'comment',
+    permissions: 'auto',
+    autoStart: true
+  }
+}
+
+export function copySettings(settings: ProjectSettings): ProjectSettings {
+  return {
+    ...settings,
+    choices: { claude: { ...settings.choices.claude }, codex: { ...settings.choices.codex } }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function agentName(value: unknown): AgentName | null {
+  return value === 'claude' || value === 'codex' ? value : null
+}
+
+function finishMode(value: unknown): Finish | null {
+  return value === 'comment' || value === 'resolve' ? value : null
+}
+
+function permissionMode(value: unknown): PermissionMode | null {
+  return value === 'auto' || value === 'manual' || value === 'inherit' ? value : null
+}
+
+function readChoice(value: unknown): AgentChoice {
+  const model = isRecord(value) && typeof value.model === 'string' ? value.model.trim() : ''
+  const effort = isRecord(value) ? value.effort : ''
+  return { model: validModel(model) ? model : '', effort: validEffort(effort) ? effort : '' }
+}
+
+/** One stored entry, with anything unknown or unsafe replaced by the default. */
+export function readSettings(value: unknown): ProjectSettings {
+  const base = defaultProjectSettings()
+  if (!isRecord(value)) return base
+  const choices = isRecord(value.choices) ? value.choices : {}
+  return {
+    agent: agentName(value.agent) ?? base.agent,
+    choices: { claude: readChoice(choices.claude), codex: readChoice(choices.codex) },
+    finish: finishMode(value.finish) ?? base.finish,
+    permissions: permissionMode(value.permissions) ?? base.permissions,
+    autoStart: typeof value.autoStart === 'boolean' ? value.autoStart : base.autoStart
+  }
+}
+
+/** Everything stored for one server, by Fixly project id; null when nothing was ever stored (before 0.7.0). */
+export function readAllSettings(value: unknown): Record<string, ProjectSettings> | null {
+  if (!isRecord(value)) return null
+  const all: Record<string, ProjectSettings> = {}
+  for (const [projectId, entry] of Object.entries(value)) {
+    if (/^\d{1,9}$/.test(projectId)) all[projectId] = readSettings(entry)
+  }
+  return all
+}
+
+/** The settings after a change, or why the change is refused. */
+export function applyChange(settings: ProjectSettings, change: unknown): { ok: true; settings: ProjectSettings } | { ok: false; reason: string } {
+  if (!isRecord(change)) return { ok: false, reason: '設定格式不正確。' }
+  const next = copySettings(settings)
+  if (change.agent !== undefined) {
+    const agent = agentName(change.agent)
+    if (!agent) return { ok: false, reason: '不支援這個 agent。' }
+    next.agent = agent
+  }
+  if (change.finish !== undefined) {
+    const finish = finishMode(change.finish)
+    if (!finish) return { ok: false, reason: '完成方式不正確。' }
+    next.finish = finish
+  }
+  if (change.permissions !== undefined) {
+    const permissions = permissionMode(change.permissions)
+    if (!permissions) return { ok: false, reason: '權限設定不正確。' }
+    next.permissions = permissions
+  }
+  if (change.autoStart !== undefined) {
+    if (typeof change.autoStart !== 'boolean') return { ok: false, reason: '自動開工設定不正確。' }
+    next.autoStart = change.autoStart
+  }
+  if (change.choice !== undefined) {
+    const choice = change.choice as ProjectSettingsChange['choice']
+    const agent = isRecord(choice) ? agentName(choice.agent) : null
+    if (!choice || !agent) return { ok: false, reason: '不支援這個 agent。' }
+    if (choice.model !== undefined) {
+      const model = typeof choice.model === 'string' ? choice.model.trim() : null
+      if (model === null || (model !== '' && !validModel(model))) {
+        return { ok: false, reason: '模型名稱只能使用英文字母、數字與 . _ : / - [ ]，最多 100 個字元。' }
+      }
+      next.choices[agent].model = model
+    }
+    if (choice.effort !== undefined) {
+      if (choice.effort !== '' && !validEffort(choice.effort)) return { ok: false, reason: '思考能力設定不正確。' }
+      next.choices[agent].effort = choice.effort
+    }
+  }
+  return { ok: true, settings: next }
+}
+
+/** The model and reasoning effort the project's agent starts with. */
+export function choiceOf(settings: ProjectSettings): AgentChoice {
+  const choice = settings.choices[settings.agent]
+  return { model: choice.model, effort: validEffort(choice.effort) ? choice.effort : '' }
+}

@@ -1,0 +1,1399 @@
+// The plugin's worker. It keeps running while the plugin is enabled (it owns a
+// status bar item), polls Fixly for card activity through the MCP Events
+// extension, and, when a person presses "交給 agent" in the panel, creates a
+// workspace for the card and starts the agent there.
+//
+// Security notes:
+// - The API token lives only in Orca's encrypted secrets, under a key bound to
+//   the Fixly origin. Changing the address never sends the old token anywhere.
+// - Every request goes to `<origin>/mcp` over https (http only on loopback),
+//   without following redirects (src/fixly.ts).
+// - Nothing written by a reporter reaches the agent's prompt (src/prompt.ts).
+// - Agents start only from a press in the panel, never from an event.
+// - Agents started for a card keep their permission checks: arguments that
+//   switch them off are removed from those launches (src/launch.ts), unless
+//   the person chose to keep Orca's own agent arguments.
+import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
+import {
+  FixlyError,
+  cardKey,
+  listProjects,
+  listWaitingCards,
+  normalizeServer,
+  plainText,
+  pollEvents,
+  validToken,
+  type CardSummary,
+  type Connection,
+  type EventPage,
+  type FixlyProject
+} from './fixly.ts'
+import {
+  remoteAgentCommand,
+  validEffort,
+  validModel,
+  withAgentChoice,
+  withPermissionMode,
+  type AgentChoice,
+  type PermissionMode
+} from './launch.ts'
+import { agentPrompt, cardUrl, promptMarker, workspaceName, type Finish } from './prompt.ts'
+import { applyChange, choiceOf, copySettings, defaultProjectSettings, readAllSettings } from './project-settings.ts'
+import type {
+  ConnectionState,
+  Focus,
+  HostView,
+  Isolation,
+  ModelOption,
+  Outcome,
+  PanelState,
+  ProjectSettings,
+  RunState,
+  RunView
+} from './protocol.ts'
+import {
+  activateRemoteWorkspace,
+  checkFixlyMcp,
+  cliRunner,
+  codexModels,
+  createRemoteWorktree,
+  listRemoteProjects,
+  orcaCliPath,
+  projectWorkspace,
+  remoteAgentStates,
+  RemoteError,
+  remoteTerminalOpen,
+  setupFixlyMcp,
+  startRemoteTerminal,
+  type CliRun,
+  type McpCheck
+} from './remote.ts'
+
+const STATUS_ITEM = 'queue'
+const FULL_REFRESH_MS = 5 * 60_000
+const MIN_BACKOFF_MS = 15_000
+const MAX_BACKOFF_MS = 5 * 60_000
+const MAX_POLL_PAGES = 5
+/** How long after a card is handed over its agent launch is still recognised (setup scripts run first). */
+const LAUNCH_WINDOW_MS = 30 * 60_000
+const WORKSPACE_CACHE_MS = 15_000
+const REMOTE_CACHE_MS = 60_000
+const RUNTIME = 'runtime:'
+
+/** The `orca` CLI for remote Orca servers: undefined finds the installed one, null turns remote projects off. */
+let cliOverride: CliRun | null | undefined
+
+/** For tests: a stand-in CLI, or null for none. */
+export function useOrcaCli(run: CliRun | null | undefined): void {
+  cliOverride = run
+}
+
+function orcaCli(): CliRun | null {
+  if (cliOverride !== undefined) return cliOverride
+  const file = orcaCliPath()
+  return file ? cliRunner(file) : null
+}
+
+type ProjectKind = 'git' | 'folder'
+
+/** The Orca project a Fixly project's cards are worked on in; a project can live on several hosts. */
+type Mapping = {
+  orcaProjectId: string
+  hostId: string | null
+  kind: ProjectKind
+  /** The project's folder, for a folder project on a remote Orca. */
+  path?: string
+}
+
+type OrcaProject = {
+  key: string
+  id: string
+  name: string
+  kind: ProjectKind
+  hostId: string | null
+  path: string
+  label: string
+}
+
+type WorkspaceRow = {
+  id: string
+  kind: 'worktree' | 'folder'
+  name: string
+  projectId?: string | null
+  hostId: string | null
+}
+
+const hostOf = (hostId: string | null | undefined) => hostId || 'local'
+const projectKey = (id: string, hostId: string | null | undefined) => `${hostOf(hostId)}|${id}`
+
+function hostLabel(hostId: string | null | undefined): string {
+  const host = hostOf(hostId)
+  if (host === 'local') return '本機'
+  if (host.startsWith('ssh:')) return 'SSH'
+  if (host.startsWith(RUNTIME)) return '遠端 Orca'
+  return host
+}
+
+/** The name, plus where it is when not on this computer, and whether it is a folder. */
+function projectLabel(name: string, kind: ProjectKind, hostId: string | null | undefined, path: string, hostName?: string): string {
+  const where = hostName ? `${hostLabel(hostId)} ${plainText(hostName, 40)}` : hostLabel(hostId)
+  const notes = [
+    hostOf(hostId) === 'local' ? null : `${where} · ${plainText(path, 80)}`,
+    kind === 'folder' ? '資料夾' : null
+  ].filter((note): note is string => note !== null)
+  return notes.length > 0 ? `${name}（${notes.join('，')}）` : name
+}
+
+/** `opus · high`, for logs and the panel; empty when the agent's own settings are used. */
+function choiceLabel(choice: AgentChoice): string {
+  return [choice.model, choice.effort].filter(Boolean).join(' · ')
+}
+
+type Run = {
+  projectId: number
+  cardId: number
+  /** The card's number as the board shows it (`#12`, `FX-12`), when Fixly gave one. */
+  key?: string
+  /** Marked 無法處理 in Fixly and not resumed yet. */
+  blocked?: boolean
+  title: string
+  workspaceId: string
+  terminalId: string | null
+  agent: string
+  /** The model and reasoning effort it was started with, when chosen (e.g. `opus · high`). */
+  choice?: string
+  state: RunState
+  isolation: Isolation
+  startedAt: number
+  /** Started on a remote Orca through the CLI; its status is read from there. */
+  remote?: { environmentId: string }
+}
+
+interface Config {
+  serverInput: string
+  origin: string | null
+  serverProblem: string | null
+  /**
+   * The agent settings Orca's Settings held before they moved to each project
+   * (0.7.0): every project known at the upgrade starts from them.
+   */
+  legacy: ProjectSettings
+  /** At most this many agents work on cards at once, over every project. */
+  maxAgents: number
+  /** List and use projects on paired remote Orca servers through the `orca` CLI. */
+  remoteProjects: boolean
+  pollMs: number
+}
+
+/** A card being handed to an agent, to recognise its launch in Orca's hooks. */
+type Launch = {
+  /** The card's project settings at the time: they decide the launch's permissions and model. */
+  settings: ProjectSettings
+  marker: string
+  branch: RegExp
+  workspaceIds: Set<string>
+  until: number
+}
+
+/** A card waiting for a free agent slot. */
+type Queued = { projectId: number; cardId: number }
+
+const ACTIVE_STATES = new Set<RunState>(['starting', 'working', 'blocked', 'waiting'])
+
+/** How people name a card: by the number the board shows, else by its id. */
+function cardName(card: { cardId: number | null; key?: string | null }): string {
+  return card.key ? `卡片 ${card.key}` : `卡片 ID ${card.cardId ?? '?'}`
+}
+const runKey = (projectId: number, cardId: number) => `${projectId}:${cardId}`
+const queueKey = (origin: string) => `queue:${origin}`
+const tokenKey = (origin: string) => `token:${origin}`
+const cursorKey = (origin: string) => `cursor:${origin}`
+const mappingKey = (origin: string) => `mapping:${origin}`
+const runsKey = (origin: string) => `runs:${origin}`
+const settingsKey = (origin: string) => `projectSettings:${origin}`
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function positiveId(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null
+}
+
+class FixlyWorker {
+  private config: Config = {
+    serverInput: '',
+    origin: null,
+    serverProblem: null,
+    legacy: defaultProjectSettings(),
+    maxAgents: 2,
+    remoteProjects: true,
+    pollMs: 30_000
+  }
+  private token: string | null = null
+  private secretsAvailable = true
+  private connection: PanelState['connection'] = { state: 'unconfigured', message: null, login: null, checkedAt: null }
+  private projects: FixlyProject[] = []
+  private cards = new Map<number, CardSummary[]>()
+  private orcaProjects: OrcaProject[] = []
+  private localProjects: OrcaProject[] = []
+  private remoteList: OrcaProject[] = []
+  private remoteAt = 0
+  private remoteLoading: Promise<void> | null = null
+  private environments = new Map<string, string>()
+  private hostChecks = new Map<string, { status: HostView['status']; detail: string | null }>()
+  private queue: Queued[] = []
+  private draining: Promise<void> | null = null
+  private workspaceCache: { at: number; rows: WorkspaceRow[] } | null = null
+  /** Folder launches in progress: the agent's prompt is sent after it starts, so it cannot be matched by text. */
+  private folderLaunches: Launch[] = []
+  private mapping: Record<string, Mapping> = {}
+  /** Agent settings per Fixly project id; null until any were stored for this server (before 0.7.0). */
+  private projectSettings: Record<string, ProjectSettings> | null = null
+  private runs: Record<string, Run> = {}
+  private cursor: string | null = null
+  private authFailed = false
+  private needsRefresh = true
+  private lastRefresh = 0
+  private backoffMs = 0
+  private nextPollMs: number | null = null
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private cycling: Promise<void> | null = null
+  private loading: Promise<void> | null = null
+  private stopped = false
+  private abort = new AbortController()
+  private starting = new Set<string>()
+  private launches = new Map<string, Launch>()
+  private disposables: { dispose(): void }[] = []
+
+  constructor(private readonly orca: OrcaWorkerApi) {}
+
+  start(): void {
+    const { orca } = this
+    const handle = orca.panels.handle.bind(orca.panels)
+    this.disposables.push(
+      handle('fixly.state', async () => {
+        await this.settle()
+        return this.state()
+      }),
+      handle('fixly.refresh', async () => {
+        await this.settle()
+        this.needsRefresh = true
+        this.authFailed = false
+        await this.cycle()
+        await this.drainQueue()
+        return this.outcome(this.connection.state !== 'error', this.connection.state === 'error' ? this.connection.message : null)
+      }),
+      handle('fixly.setServer', async ({ url }) => this.setServer(url)),
+      handle('fixly.setToken', async ({ token }) => this.setToken(token)),
+      handle('fixly.clearToken', async () => this.clearToken()),
+      handle('fixly.forgetServer', async () => this.forgetServer()),
+      handle('fixly.focus', async ({ workspaceId }) => this.focus(workspaceId)),
+      handle('fixly.mapProject', async ({ projectId, orcaProjectKey }) => this.mapProject(projectId, orcaProjectKey)),
+      handle('fixly.projectSettings', async ({ projectId, change }) => this.changeProjectSettings(projectId, change)),
+      handle('fixly.start', async ({ projectId, cardId }) => this.startCard(projectId, cardId)),
+      handle('fixly.startAll', async ({ projectId }) => this.startAll(projectId)),
+      handle('fixly.mcpCheck', async ({ host }) => this.mcp(host, false)),
+      handle('fixly.mcpSetup', async ({ host }) => this.mcp(host, true)),
+      handle('fixly.openWorkspace', async ({ projectId, cardId }) => this.openWorkspace(projectId, cardId)),
+      handle('fixly.forgetRun', async ({ projectId, cardId }) => this.forgetRun(projectId, cardId)),
+      orca.commands.register('fixly.refresh', async () => {
+        await this.settle()
+        this.needsRefresh = true
+        this.authFailed = false
+        await this.cycle()
+        return this.summary()
+      }),
+      orca.events.on('agent.status.changed', (payload) => this.agentChanged(payload)),
+      orca.hooks.on('workspace.create.after', (event) => this.workspaceCreated(event)),
+      orca.hooks.on('agent.launch.before', (event, next) => this.guardLaunch(event, next)),
+      orca.settings.onDidChange(() => {
+        void this.reload()
+      })
+    )
+    void this.reload()
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true
+    this.abort.abort()
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = null
+    for (const disposable of this.disposables) disposable.dispose()
+    await this.cycling?.catch(() => undefined)
+  }
+
+  /** Waits for a reload or poll in progress, so answers reflect it. */
+  private async settle(): Promise<void> {
+    await this.loading?.catch(() => undefined)
+    await this.cycling?.catch(() => undefined)
+    await this.draining?.catch(() => undefined)
+  }
+
+  // ---- Configuration -------------------------------------------------------
+
+  private async readConfig(): Promise<Config> {
+    const settings = await this.orca.settings.get().catch(() => ({}) as Record<string, unknown>)
+    const serverInput = typeof settings.serverUrl === 'string' ? settings.serverUrl : ''
+    const server = serverInput.trim() ? normalizeServer(serverInput) : null
+    const agent = settings.agent === 'codex' ? 'codex' : 'claude'
+    const finish: Finish = settings.finish === 'resolve' ? 'resolve' : 'comment'
+    const permissions: PermissionMode =
+      settings.agentPermissions === 'inherit' ? 'inherit' : settings.agentPermissions === 'manual' ? 'manual' : 'auto'
+    const autoStart = settings.autoStart !== false
+    const agents = typeof settings.maxAgents === 'number' && Number.isFinite(settings.maxAgents) ? settings.maxAgents : 2
+    const maxAgents = Math.min(8, Math.max(1, Math.round(agents)))
+    const remoteProjects = settings.remoteProjects !== false
+    const seconds = typeof settings.pollSeconds === 'number' && Number.isFinite(settings.pollSeconds) ? settings.pollSeconds : 30
+    const choice = (name: string): AgentChoice => {
+      const model = settings[`${name}Model`]
+      const effort = settings[`${name}Effort`]
+      return {
+        model: typeof model === 'string' && validModel(model.trim()) ? model.trim() : '',
+        effort: validEffort(effort) ? effort : ''
+      }
+    }
+    return {
+      serverInput,
+      origin: server?.ok ? server.origin : null,
+      serverProblem: server && !server.ok ? server.reason : null,
+      legacy: { agent, choices: { claude: choice('claude'), codex: choice('codex') }, finish, permissions, autoStart },
+      maxAgents,
+      remoteProjects,
+      pollMs: Math.min(600, Math.max(15, Math.round(seconds))) * 1000
+    }
+  }
+
+  /** Reads settings, the token for the configured origin and what was stored for it. */
+  private reload(): Promise<void> {
+    const run = (async () => {
+      await this.cycling?.catch(() => undefined)
+      const previous = this.config.origin
+      this.config = await this.readConfig()
+      const origin = this.config.origin
+      if (origin !== previous) {
+        this.projects = []
+        this.cards.clear()
+        this.cursor = null
+        this.backoffMs = 0
+      }
+      this.authFailed = false
+      this.needsRefresh = true
+      this.secretsAvailable = await this.orca.host
+        .call('secrets.protection')
+        .then((answer) => answer.status === 'os-keyring')
+        .catch(() => false)
+      this.token = null
+      this.mapping = {}
+      this.projectSettings = null
+      this.runs = {}
+      this.queue = []
+      if (origin) {
+        const token = await this.orca.secrets.get(tokenKey(origin)).catch(() => null)
+        this.token = token && validToken(token) ? token : null
+        const cursor = await this.orca.storage.get(cursorKey(origin)).catch(() => null)
+        this.cursor = typeof cursor === 'string' && /^\d{1,19}$/.test(cursor) ? cursor : null
+        this.mapping = this.readMapping(await this.orca.storage.get(mappingKey(origin)).catch(() => null))
+        this.projectSettings = readAllSettings(await this.orca.storage.get(settingsKey(origin)).catch(() => null))
+        this.runs = this.readRuns(await this.orca.storage.get(runsKey(origin)).catch(() => null))
+        this.queue = this.readQueue(await this.orca.storage.get(queueKey(origin)).catch(() => null))
+      }
+      await this.loadOrcaProjects()
+    })()
+      .catch((error) => this.orca.log(`reload failed: ${error instanceof Error ? error.message : 'unknown error'}`))
+      .then(() => this.cycle())
+    this.loading = run
+    return run
+  }
+
+  private readQueue(value: unknown): Queued[] {
+    if (!Array.isArray(value)) return []
+    return value.flatMap((item) => {
+      const projectId = isRecord(item) ? positiveId(item.projectId) : null
+      const cardId = isRecord(item) ? positiveId(item.cardId) : null
+      return projectId === null || cardId === null ? [] : [{ projectId, cardId }]
+    })
+  }
+
+  private readMapping(value: unknown): Record<string, Mapping> {
+    const mapping: Record<string, Mapping> = {}
+    if (!isRecord(value)) return mapping
+    for (const [projectId, entry] of Object.entries(value)) {
+      if (!/^\d{1,9}$/.test(projectId) || !isRecord(entry) || typeof entry.orcaProjectId !== 'string') continue
+      mapping[projectId] = {
+        orcaProjectId: entry.orcaProjectId,
+        hostId: typeof entry.hostId === 'string' ? entry.hostId : null,
+        kind: entry.kind === 'folder' ? 'folder' : 'git',
+        ...(typeof entry.path === 'string' ? { path: entry.path } : {})
+      }
+    }
+    return mapping
+  }
+
+  private readRuns(value: unknown): Record<string, Run> {
+    const runs: Record<string, Run> = {}
+    if (!isRecord(value)) return runs
+    const states = new Set<RunState>(['starting', 'working', 'blocked', 'waiting', 'done'])
+    for (const entry of Object.values(value)) {
+      if (!isRecord(entry)) continue
+      const projectId = positiveId(entry.projectId)
+      const cardId = positiveId(entry.cardId)
+      if (projectId === null || cardId === null || typeof entry.workspaceId !== 'string') continue
+      runs[runKey(projectId, cardId)] = {
+        projectId,
+        cardId,
+        ...(cardKey(entry.key) ? { key: cardKey(entry.key) as string } : {}),
+        ...(entry.blocked === true ? { blocked: true } : {}),
+        title: plainText(entry.title, 120),
+        workspaceId: entry.workspaceId,
+        terminalId: typeof entry.terminalId === 'string' ? entry.terminalId : null,
+        agent: typeof entry.agent === 'string' ? entry.agent : 'claude',
+        ...(typeof entry.choice === 'string' && entry.choice.length <= 120 ? { choice: entry.choice } : {}),
+        state: states.has(entry.state as RunState) ? (entry.state as RunState) : 'starting',
+        isolation: entry.isolation === 'folder' ? 'folder' : 'worktree',
+        startedAt: typeof entry.startedAt === 'number' ? entry.startedAt : 0,
+        ...(isRecord(entry.remote) && typeof entry.remote.environmentId === 'string'
+          ? { remote: { environmentId: entry.remote.environmentId } }
+          : {})
+      }
+    }
+    return runs
+  }
+
+  /** Projects Orca's plugin API lists (this computer), plus those on remote Orca servers. */
+  private async loadOrcaProjects(): Promise<void> {
+    try {
+      const answer = await this.orca.host.call('project.list')
+      this.localProjects = answer.projects
+        .filter((project) => !project.hidden)
+        .map((project) => {
+          const name = plainText(project.name, 80) || project.id
+          const kind: ProjectKind = project.kind === 'git' ? 'git' : 'folder'
+          return {
+            key: projectKey(project.id, project.hostId),
+            id: project.id,
+            name,
+            kind,
+            hostId: project.hostId,
+            path: project.path,
+            label: projectLabel(name, kind, project.hostId, project.path)
+          }
+        })
+    } catch {
+      this.localProjects = []
+    }
+    this.mergeProjects()
+    // The CLI takes seconds per server, so remote projects load in the background, once connected.
+    if (this.config.origin && Date.now() - this.remoteAt > REMOTE_CACHE_MS) void this.loadRemoteProjects()
+  }
+
+  private mergeProjects(): void {
+    const keys = new Set(this.localProjects.map((project) => project.key))
+    const remote = this.config.remoteProjects ? this.remoteList.filter((project) => !keys.has(project.key)) : []
+    this.orcaProjects = [...this.localProjects, ...remote]
+  }
+
+  private loadRemoteProjects(): Promise<void> {
+    if (this.remoteLoading) return this.remoteLoading
+    const cli = this.config.remoteProjects ? orcaCli() : null
+    if (!cli) {
+      this.remoteList = []
+      this.mergeProjects()
+      return Promise.resolve()
+    }
+    const run = listRemoteProjects(cli)
+      .then((projects) => {
+        this.environments = new Map(projects.map((project) => [project.environmentId, project.environmentName]))
+        this.remoteList = projects.map((project) => {
+          const hostId = `${RUNTIME}${project.environmentId}`
+          const name = plainText(project.name, 80) || project.repoId
+          return {
+            key: projectKey(project.repoId, hostId),
+            id: project.repoId,
+            name,
+            kind: project.kind,
+            hostId,
+            path: project.path,
+            label: projectLabel(name, project.kind, hostId, project.path, project.environmentName)
+          }
+        })
+        this.remoteAt = Date.now()
+        this.mergeProjects()
+        this.publish()
+      })
+      .catch((error) => this.orca.log(`listing remote Orca projects failed: ${error instanceof Error ? error.message : 'unknown'}`))
+      .finally(() => {
+        this.remoteLoading = null
+      })
+    this.remoteLoading = run
+    return run
+  }
+
+  private connectionInfo(): Connection | null {
+    const { origin } = this.config
+    return origin && this.token ? { origin, token: this.token, signal: this.abort.signal } : null
+  }
+
+  // ---- Polling -------------------------------------------------------------
+
+  /** One round: refresh the card lists when needed, then read new activity. */
+  private cycle(): Promise<void> {
+    if (this.cycling) return this.cycling
+    const run = this.runCycle().finally(() => {
+      this.cycling = null
+      this.schedule()
+      void this.drainQueue()
+    })
+    this.cycling = run
+    return run
+  }
+
+  private schedule(): void {
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = null
+    if (this.stopped || !this.connectionInfo() || this.authFailed) return
+    const delay = this.backoffMs || Math.max(this.config.pollMs, this.nextPollMs ?? 0)
+    this.timer = setTimeout(() => {
+      this.timer = null
+      void this.cycle()
+    }, delay)
+  }
+
+  private async runCycle(): Promise<void> {
+    if (this.stopped) return
+    const connection = this.connectionInfo()
+    if (!connection) {
+      this.setConnection(
+        'unconfigured',
+        this.config.serverProblem ??
+          (!this.config.origin ? '請先設定 Fixly 網址。' : '請輸入 Fixly 的 API 權杖。'),
+        null
+      )
+      this.publish()
+      return
+    }
+    if (this.authFailed) {
+      this.publish()
+      return
+    }
+    try {
+      if (this.needsRefresh || Date.now() - this.lastRefresh > FULL_REFRESH_MS) await this.refresh(connection)
+      let changed = false
+      for (let page = 0; page < MAX_POLL_PAGES; page += 1) {
+        const firstPoll = this.cursor === null
+        const answer = await pollEvents(connection, this.cursor)
+        changed = this.absorb(answer, firstPoll) || changed
+        this.cursor = answer.cursor
+        this.nextPollMs = answer.nextPollMs
+        await this.orca.storage.set(cursorKey(connection.origin), answer.cursor)
+        if (!answer.hasMore) break
+      }
+      if (changed) await this.refresh(connection)
+      await this.checkRemoteRuns()
+      this.backoffMs = 0
+      this.setConnection('ok', null, this.connection.login)
+    } catch (error) {
+      this.failed(error)
+    }
+    this.publish()
+  }
+
+  private failed(error: unknown): void {
+    if (this.stopped) return
+    const message = error instanceof FixlyError ? error.message : '和 Fixly 連線時發生未預期的錯誤。'
+    if (error instanceof FixlyError && error.kind === 'auth') {
+      // Stop calling with a refused token until the person enters a new one.
+      this.authFailed = true
+      this.setConnection('error', message, null)
+      void this.notify('Fixly 權杖失效', '請在 Fixly 面板的「設定」重新輸入 API 權杖。')
+      return
+    }
+    this.backoffMs = Math.min(MAX_BACKOFF_MS, Math.max(MIN_BACKOFF_MS, this.backoffMs * 2))
+    this.setConnection('error', message, this.connection.login)
+  }
+
+  /** Reads project names and the waiting cards of every mapped project. */
+  private async refresh(connection: Connection): Promise<void> {
+    const answer = await listProjects(connection)
+    this.projects = answer.projects
+    await this.keepProjectSettings(connection.origin)
+    this.connection.login = answer.login || null
+    const next = new Map<number, CardSummary[]>()
+    for (const project of answer.projects) {
+      if (!this.mapping[String(project.id)]) continue
+      next.set(project.id, await listWaitingCards(connection, project.id))
+    }
+    this.cards = next
+    this.lastRefresh = Date.now()
+    this.needsRefresh = false
+    await this.loadOrcaProjects()
+  }
+
+  /** Notes what a page of events changes; true when the card lists need reading again. */
+  private absorb(page: EventPage, firstPoll: boolean): boolean {
+    let changed = false
+    for (const event of page.events) {
+      if (!this.mapping[String(event.projectId)]) continue
+      changed = true
+      this.followRun(event)
+      if (event.kind === 'card_created' && !firstPoll && event.cardId !== null) {
+        const project = this.projects.find((item) => item.id === event.projectId)?.name ?? `專案 ${event.projectId}`
+        void this.notify(`Fixly 新卡片：${project}`, [event.cardKey, event.cardTitle].filter(Boolean).join(' ') || cardName(event))
+        if (this.settingsFor(event.projectId).autoStart) this.enqueue([{ projectId: event.projectId, cardId: event.cardId }])
+      }
+    }
+    return changed
+  }
+
+  /** Keeps a run in step with its card being marked 無法處理 or resumed in Fixly. */
+  private followRun(event: EventPage['events'][number]): void {
+    if (event.cardId === null) return
+    const run = this.runs[runKey(event.projectId, event.cardId)]
+    if (!run) return
+    if (!run.key && event.cardKey) run.key = event.cardKey
+    const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
+    if (event.kind === 'card_blocked' && !run.blocked) {
+      run.blocked = true
+      void this.notify('Fixly：卡片標記為無法處理', `${label}：原因已寫在卡片上，等發布者或管理員補充。`)
+    } else if (event.kind === 'card_unblocked' && run.blocked) {
+      delete run.blocked
+      void this.notify('Fixly：卡片恢復處理', `${label}：開啟工作區請 agent 讀取新的留言後繼續。`)
+    } else {
+      return
+    }
+    void this.saveRuns()
+  }
+
+  private setConnection(state: ConnectionState, message: string | null, login: string | null): void {
+    this.connection = { state, message, login, checkedAt: Date.now() }
+  }
+
+  // ---- Panel requests ------------------------------------------------------
+
+  private async setServer(url: unknown): Promise<Outcome> {
+    await this.settle()
+    if (typeof url !== 'string') return this.outcome(false, '網址格式不正確。')
+    const checked = normalizeServer(url)
+    if (!checked.ok) return this.outcome(false, checked.reason)
+    await this.orca.settings.set('serverUrl', checked.origin)
+    await this.reload()
+    return this.outcome(true, this.token ? null : '網址已儲存。這個網址還沒有權杖，請輸入 API 權杖。')
+  }
+
+  private async setToken(token: unknown): Promise<Outcome> {
+    await this.settle()
+    const origin = this.config.origin
+    if (!origin) return this.outcome(false, this.config.serverProblem ?? '請先設定 Fixly 網址。')
+    const value = typeof token === 'string' ? token.trim() : ''
+    if (!validToken(value)) return this.outcome(false, 'API 權杖格式不正確：應為 fixly_ 開頭加 64 個十六進位字元。')
+    if (!this.secretsAvailable) {
+      return this.outcome(false, '這台電腦沒有可用的系統金鑰庫，無法安全保存權杖。')
+    }
+    try {
+      // Keep the token only if Fixly accepts it.
+      await listProjects({ origin, token: value, signal: this.abort.signal })
+    } catch (error) {
+      return this.outcome(false, error instanceof FixlyError ? error.message : '無法確認這個權杖。')
+    }
+    await this.orca.secrets.set(tokenKey(origin), value)
+    await this.reload()
+    return this.outcome(true, null)
+  }
+
+  private async clearToken(): Promise<Outcome> {
+    await this.settle()
+    const origin = this.config.origin
+    if (origin) await this.orca.secrets.delete(tokenKey(origin))
+    await this.reload()
+    return this.outcome(true, null)
+  }
+
+  private async forgetServer(): Promise<Outcome> {
+    await this.settle()
+    const origin = this.config.origin
+    if (origin) {
+      await this.orca.secrets.delete(tokenKey(origin))
+      for (const key of [cursorKey(origin), mappingKey(origin), settingsKey(origin), runsKey(origin), queueKey(origin)]) {
+        await this.orca.storage.delete(key)
+      }
+    }
+    await this.orca.settings.set('serverUrl', '')
+    await this.reload()
+    return this.outcome(true, null)
+  }
+
+  private async mapProject(projectId: unknown, orcaProjectKey: unknown): Promise<Outcome> {
+    await this.settle()
+    const origin = this.config.origin
+    const id = positiveId(projectId)
+    if (!origin || id === null) return this.outcome(false, '請先完成連線設定。')
+    if (orcaProjectKey === null) {
+      delete this.mapping[String(id)]
+    } else {
+      await this.loadOrcaProjects()
+      let target = this.orcaProjects.find((project) => project.key === orcaProjectKey)
+      if (!target && typeof orcaProjectKey === 'string' && orcaProjectKey.startsWith(RUNTIME)) {
+        await this.loadRemoteProjects()
+        target = this.orcaProjects.find((project) => project.key === orcaProjectKey)
+      }
+      if (!target) return this.outcome(false, '找不到這個 Orca 專案。')
+      this.mapping[String(id)] = {
+        orcaProjectId: target.id,
+        hostId: target.hostId,
+        kind: target.kind,
+        ...(hostOf(target.hostId).startsWith(RUNTIME) ? { path: target.path } : {})
+      }
+    }
+    await this.orca.storage.set(mappingKey(origin), this.mapping)
+    this.needsRefresh = true
+    await this.cycle()
+    return this.outcome(true, null)
+  }
+
+  // ---- Per-project settings ------------------------------------------------
+
+  /** A project's agent settings: stored, else Orca's old shared Settings before the upgrade, else the defaults. */
+  private settingsFor(projectId: number): ProjectSettings {
+    const stored = this.projectSettings?.[String(projectId)]
+    if (stored) return stored
+    return this.projectSettings === null ? this.config.legacy : defaultProjectSettings()
+  }
+
+  /**
+   * The first time projects are listed for a server after the upgrade, every
+   * project keeps what Orca's shared Settings said, so nothing changes for
+   * the person. Projects that appear later start from the defaults.
+   */
+  private async keepProjectSettings(origin: string): Promise<void> {
+    if (this.projectSettings !== null) return
+    const seeded: Record<string, ProjectSettings> = {}
+    for (const project of this.projects) seeded[String(project.id)] = copySettings(this.config.legacy)
+    this.projectSettings = seeded
+    await this.orca.storage.set(settingsKey(origin), this.projectSettings)
+    this.orca.log(`project settings started from the shared settings for ${this.projects.length} project(s)`)
+  }
+
+  private async changeProjectSettings(projectId: unknown, change: unknown): Promise<Outcome> {
+    await this.settle()
+    const origin = this.config.origin
+    const id = positiveId(projectId)
+    if (!origin || id === null) return this.outcome(false, '請先完成連線設定。')
+    if (!this.projects.some((project) => project.id === id)) return this.outcome(false, '找不到這個 Fixly 專案。')
+    const result = applyChange(this.settingsFor(id), change)
+    if (!result.ok) return this.outcome(false, result.reason)
+    this.projectSettings = { ...(this.projectSettings ?? {}), [String(id)]: result.settings }
+    await this.orca.storage.set(settingsKey(origin), this.projectSettings)
+    this.publish()
+    return this.outcome(true, null)
+  }
+
+  private async startCard(projectId: unknown, cardId: unknown): Promise<Outcome> {
+    await this.settle()
+    const result = await this.startCardNow(projectId, cardId)
+    const project = positiveId(projectId)
+    const card = positiveId(cardId)
+    if (result.ok && project !== null && card !== null) await this.dequeue(project, card)
+    return this.outcome(result.ok, result.message)
+  }
+
+  /** Starts a card at once; `retry` means it can be tried again later (its folder is busy). */
+  private async startCardNow(projectId: unknown, cardId: unknown): Promise<{ ok: boolean; message: string | null; retry: boolean }> {
+    const fail = (message: string, retry = false) => ({ ok: false, message, retry })
+    const fixlyProject = positiveId(projectId)
+    const card = positiveId(cardId)
+    const connection = this.connectionInfo()
+    if (fixlyProject === null || card === null) return fail('卡片編號不正確。')
+    if (!connection || this.authFailed) return fail('請先完成 Fixly 連線設定。')
+    const target = this.mapping[String(fixlyProject)]
+    if (!target) return fail('請先在「專案」分頁為這個 Fixly 專案選擇 Orca 專案。')
+    const key = runKey(fixlyProject, card)
+    const existing = this.runs[key]
+    if (this.starting.has(key) || (existing && existing.state !== 'done')) {
+      return fail('這張卡片已經交給 agent 了。')
+    }
+    this.starting.add(key)
+    try {
+      // Read the list again: the card may have been claimed since the panel drew it.
+      const waiting = await listWaitingCards(connection, fixlyProject)
+      this.cards.set(fixlyProject, waiting)
+      const summary = waiting.find((item) => item.id === card)
+      if (!summary) {
+        this.publish()
+        return fail('這張卡片已被認領、已結案或不存在。')
+      }
+      // Recognise this card's agent launch, which may come after setup runs.
+      const settings = copySettings(this.settingsFor(fixlyProject))
+      const launch: Launch = {
+        settings,
+        marker: promptMarker(fixlyProject, card),
+        branch: new RegExp(`(^|/)${workspaceName(fixlyProject, card)}$`),
+        workspaceIds: new Set(),
+        until: Date.now() + LAUNCH_WINDOW_MS
+      }
+      this.launches.set(key, launch)
+      const started = hostOf(target.hostId).startsWith(RUNTIME)
+        ? await this.launchRemote(target, fixlyProject, card, connection.origin, settings)
+        : target.kind === 'folder'
+          ? await this.launchInFolder(target, launch, agentPrompt(connection.origin, fixlyProject, card, settings.finish, 'folder'))
+          : await this.orca.host.call('workspace.create', {
+              projectId: target.orcaProjectId,
+              ...(target.hostId ? { hostId: target.hostId } : {}),
+              name: workspaceName(fixlyProject, card),
+              agent: settings.agent,
+              prompt: agentPrompt(connection.origin, fixlyProject, card, settings.finish, 'worktree')
+            })
+      if ('refused' in started) {
+        this.launches.delete(key)
+        return fail(started.refused, started.busy === true)
+      }
+      this.runs[key] = {
+        projectId: fixlyProject,
+        cardId: card,
+        ...(summary.key ? { key: summary.key } : {}),
+        title: summary.title,
+        workspaceId: started.workspaceId,
+        terminalId: started.terminalId ?? null,
+        agent: settings.agent,
+        ...(choiceLabel(choiceOf(settings)) ? { choice: choiceLabel(choiceOf(settings)) } : {}),
+        state: 'starting',
+        isolation: target.kind === 'folder' ? 'folder' : 'worktree',
+        startedAt: Date.now()
+      }
+      if ('environmentId' in started && typeof started.environmentId === 'string') {
+        this.runs[key].remote = { environmentId: started.environmentId }
+      }
+      launch.workspaceIds.add(started.workspaceId)
+      await this.saveRuns()
+      this.publish()
+      return { ok: true, message: null, retry: false }
+    } catch (error) {
+      this.launches.delete(key)
+      if (error instanceof RemoteError) {
+        this.orca.log(`remote start failed: ${error.message}`)
+        return fail(`遠端 Orca 無法建立工作區或啟動 agent：${error.message}`)
+      }
+      if (error instanceof FixlyError) {
+        if (error.kind === 'auth') this.failed(error)
+        return fail(error.message)
+      }
+      const code = isRecord(error) && typeof error.code === 'string' ? error.code : ''
+      const remote = hostOf(target.hostId) !== 'local'
+      const reason =
+        code === 'consent_required' || code === 'capability_denied'
+          ? '外掛尚未取得建立工作區或啟動 agent 的權限。'
+          : remote
+            ? `Orca 無法在${hostLabel(target.hostId)}主機上建立工作區或啟動 agent，請確認主機已連線。`
+            : 'Orca 無法建立工作區或啟動 agent。'
+      this.orca.log(`starting an agent failed: ${code || 'unknown'}`)
+      return fail(reason)
+    } finally {
+      this.starting.delete(key)
+    }
+  }
+
+  /**
+   * A card for a project on a remote Orca: a worktree there (or the folder
+   * project's own folder), then a terminal running the agent with a command
+   * this plugin builds, so the remote Orca's agent arguments never apply.
+   */
+  private async launchRemote(
+    target: Mapping,
+    projectId: number,
+    cardId: number,
+    origin: string,
+    settings: ProjectSettings
+  ): Promise<{ workspaceId: string; terminalId: string; environmentId: string } | { refused: string; busy?: boolean }> {
+    const cli = this.config.remoteProjects ? orcaCli() : null
+    if (!cli) return { refused: '找不到 Orca CLI，無法使用遠端 Orca 的專案。' }
+    const environmentId = hostOf(target.hostId).slice(RUNTIME.length)
+    const title = `Fixly #${cardId}`
+    if (target.kind === 'folder') {
+      const folder = target.path ?? this.orcaProjects.find((project) => project.key === projectKey(target.orcaProjectId, target.hostId))?.path
+      if (!folder) return { refused: '找不到這個資料夾專案的位置，請在「專案」分頁重新選擇 Orca 專案。' }
+      const workspaceId = await projectWorkspace(cli, environmentId, target.orcaProjectId, folder)
+      if (!workspaceId) return { refused: '找不到這個資料夾專案的工作區。' }
+      const busy = Object.values(this.runs).find((run) => run.workspaceId === workspaceId && run.state !== 'done')
+      if (busy) return { refused: `這個資料夾已有 agent 在處理${cardName(busy)}，完成後再交給下一張。`, busy: true }
+      const prompt = agentPrompt(origin, projectId, cardId, settings.finish, 'folder')
+      const command = remoteAgentCommand(settings.agent, prompt, settings.permissions, choiceOf(settings))
+      const terminalId = await startRemoteTerminal(cli, environmentId, workspaceId, title, command)
+      return { workspaceId, terminalId, environmentId }
+    }
+    const worktree = await createRemoteWorktree(cli, environmentId, target.orcaProjectId, workspaceName(projectId, cardId))
+    const prompt = agentPrompt(origin, projectId, cardId, settings.finish, 'worktree')
+    try {
+      const command = remoteAgentCommand(settings.agent, prompt, settings.permissions, choiceOf(settings))
+      const terminalId = await startRemoteTerminal(cli, environmentId, worktree.id, title, command)
+      return { workspaceId: worktree.id, terminalId, environmentId }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '未知的錯誤'
+      throw new RemoteError(`已建立工作區 ${workspaceName(projectId, cardId)}，但無法啟動 agent（${reason}）`)
+    }
+  }
+
+  /**
+   * Remote agents send no status events here, so each round reads them from
+   * the remote Orca: the agent's state by its terminal, or done once that
+   * terminal is closed.
+   */
+  private async checkRemoteRuns(): Promise<void> {
+    const open = Object.values(this.runs).filter((run) => run.remote && run.state !== 'done' && run.terminalId)
+    const cli = open.length > 0 && this.config.remoteProjects ? orcaCli() : null
+    if (!cli) return
+    let changed = false
+    const byEnvironment = new Map<string, Run[]>()
+    for (const run of open) byEnvironment.set(run.remote!.environmentId, [...(byEnvironment.get(run.remote!.environmentId) ?? []), run])
+    for (const [environmentId, runs] of byEnvironment) {
+      const states = await remoteAgentStates(cli, environmentId).catch(() => null)
+      if (!states) continue // The remote Orca is not reachable right now; check again next round.
+      for (const run of runs) {
+        let next: RunState | undefined = states.get(run.terminalId!)
+        if (!next) {
+          const running = await remoteTerminalOpen(cli, environmentId, run.terminalId!).catch(() => true)
+          next = running ? (run.state === 'starting' ? 'working' : run.state) : 'done'
+        }
+        if (next === run.state) continue
+        run.state = next
+        changed = true
+        const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
+        if (next === 'done') void this.notify('Fixly：agent 已完成', label)
+        if (next === 'blocked' || next === 'waiting') void this.notify('Fixly：agent 需要你回應', label)
+      }
+    }
+    if (changed) await this.saveRuns()
+  }
+
+  /**
+   * A folder project has no branches to give the card its own worktree, so the
+   * agent starts in the project's folder workspace, one card at a time.
+   */
+  private async launchInFolder(
+    target: Mapping,
+    launch: Launch,
+    prompt: string
+  ): Promise<{ workspaceId: string; terminalId: string | null } | { refused: string; busy?: boolean }> {
+    const rows = await this.workspaceRows(true)
+    const workspace = rows.find(
+      (row) => row.kind === 'folder' && row.projectId === target.orcaProjectId && hostOf(row.hostId) === hostOf(target.hostId)
+    )
+    if (!workspace) return { refused: '找不到這個資料夾專案的工作區，請先在 Orca 開啟它。' }
+    const busy = Object.values(this.runs).find((run) => run.workspaceId === workspace.id && run.state !== 'done')
+    if (busy) return { refused: `這個資料夾已有 agent 在處理${cardName(busy)}，完成後再交給下一張。`, busy: true }
+    launch.workspaceIds.add(workspace.id)
+    this.folderLaunches.push(launch)
+    try {
+      const started = await this.orca.host.call('agent.launch', { workspaceId: workspace.id, agent: launch.settings.agent, prompt })
+      return { workspaceId: workspace.id, terminalId: started.terminalId }
+    } finally {
+      this.folderLaunches = this.folderLaunches.filter((item) => item !== launch)
+    }
+  }
+
+  private async workspaceRows(fresh = false): Promise<WorkspaceRow[]> {
+    const cached = this.workspaceCache
+    if (!fresh && cached && Date.now() - cached.at < WORKSPACE_CACHE_MS) return cached.rows
+    const answer = await this.orca.host.call('workspace.list')
+    const rows: WorkspaceRow[] = answer.workspaces.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      name: row.name,
+      projectId: row.projectId ?? null,
+      hostId: row.hostId
+    }))
+    this.workspaceCache = { at: Date.now(), rows }
+    return rows
+  }
+
+  /** The Fixly projects mapped to the Orca project of a workspace, for "跟隨目前工作區". */
+  private async focus(workspaceId: unknown): Promise<Focus> {
+    if (typeof workspaceId !== 'string' || !workspaceId) return { projectIds: [], label: null }
+    let row = (await this.workspaceRows().catch(() => [])).find((item) => item.id === workspaceId)
+    // A workspace created after the cached list was read.
+    if (!row) row = (await this.workspaceRows(true).catch(() => [])).find((item) => item.id === workspaceId)
+    if (!row?.projectId) return { projectIds: [], label: null }
+    const orcaProject = this.orcaProjects.find((project) => project.key === projectKey(row.projectId as string, row.hostId))
+    const projectIds = Object.entries(this.mapping)
+      .filter(([, mapped]) => mapped.orcaProjectId === row.projectId && hostOf(mapped.hostId) === hostOf(row.hostId))
+      .map(([id]) => Number(id))
+    return { projectIds, label: orcaProject?.label ?? row.name }
+  }
+
+  // ---- Queue ---------------------------------------------------------------
+
+  private activeCount(): number {
+    return Object.values(this.runs).filter((run) => ACTIVE_STATES.has(run.state)).length + this.starting.size
+  }
+
+  private enqueue(items: Queued[]): number {
+    let added = 0
+    for (const item of items) {
+      const key = runKey(item.projectId, item.cardId)
+      if (this.queue.some((queued) => runKey(queued.projectId, queued.cardId) === key)) continue
+      if (this.runs[key] && this.runs[key].state !== 'done') continue
+      this.queue.push(item)
+      added += 1
+    }
+    if (added > 0) void this.saveQueue()
+    return added
+  }
+
+  private async dequeue(projectId: number, cardId: number): Promise<void> {
+    const before = this.queue.length
+    this.queue = this.queue.filter((item) => item.projectId !== projectId || item.cardId !== cardId)
+    if (this.queue.length !== before) await this.saveQueue()
+  }
+
+  private async saveQueue(): Promise<void> {
+    if (this.config.origin) await this.orca.storage.set(queueKey(this.config.origin), this.queue)
+  }
+
+  /**
+   * Starts queued cards while fewer than `maxAgents` agents are working. A card
+   * that cannot start (claimed meanwhile, project unmapped) leaves the queue;
+   * one whose folder is busy waits for the next round.
+   */
+  private drainQueue(): Promise<void> {
+    if (this.draining) return this.draining
+    if (this.stopped || this.cycling || !this.connectionInfo() || this.authFailed) return Promise.resolve()
+    const run = this.drainNow().finally(() => {
+      this.draining = null
+      this.publish()
+    })
+    this.draining = run
+    return run
+  }
+
+  private async drainNow(): Promise<void> {
+    {
+      const deferred: Queued[] = []
+      while (this.queue.length > 0 && this.activeCount() < this.config.maxAgents) {
+        const next = this.queue.shift() as Queued
+        const result = await this.startCardNow(next.projectId, next.cardId)
+        if (result.ok) {
+          void this.notify('Fixly：已自動交給 agent', cardName(this.runs[runKey(next.projectId, next.cardId)] ?? next))
+        } else if (result.retry) {
+          deferred.push(next)
+        } else {
+          this.orca.log(`queued card ${next.projectId}:${next.cardId} not started: ${result.message ?? 'unknown'}`)
+        }
+      }
+      this.queue = [...deferred, ...this.queue]
+      await this.saveQueue()
+    }
+  }
+
+  private async startAll(projectId: unknown): Promise<Outcome> {
+    await this.settle()
+    const project = positiveId(projectId)
+    if (project === null || !this.mapping[String(project)]) return this.outcome(false, '請先在「專案」分頁為這個 Fixly 專案選擇 Orca 專案。')
+    const cards = (this.cards.get(project) ?? []).filter((card) => !this.activeRun(project, card.id))
+    const added = this.enqueue(cards.map((card) => ({ projectId: project, cardId: card.id })))
+    await this.saveQueue()
+    await this.drainQueue()
+    return this.outcome(true, added > 0 ? `已排入 ${added} 張卡片，最多同時 ${this.config.maxAgents} 個 agent 處理。` : '沒有可排入的卡片。')
+  }
+
+  // ---- Fixly MCP on agent hosts ----------------------------------------------
+
+  private hostsView(): HostView[] {
+    const keys = ['local', ...[...this.environments.keys()].map((id) => `${RUNTIME}${id}`)]
+    return keys.map((key) => {
+      const check = this.hostChecks.get(key)
+      const label = key === 'local' ? '本機' : `遠端 Orca ${this.environments.get(key.slice(RUNTIME.length)) ?? ''}`.trim()
+      return { key, label, status: check?.status ?? 'unknown', detail: check?.detail ?? null }
+    })
+  }
+
+  /** A workspace on the host to run a short setup script in. */
+  private async hostWorkspace(host: string, cli: CliRun): Promise<string | null> {
+    if (host === 'local') {
+      const rows = (await this.workspaceRows(true).catch(() => [])).filter(
+        (row) => hostOf(row.hostId) === 'local' && row.kind === 'worktree'
+      )
+      // Prefer a project the person mapped to Fixly, so the short setup terminal opens there.
+      const mapped = new Set(Object.values(this.mapping).filter((item) => hostOf(item.hostId) === 'local').map((item) => item.orcaProjectId))
+      return (rows.find((row) => row.projectId && mapped.has(row.projectId)) ?? rows[0])?.id ?? null
+    }
+    const environmentId = host.slice(RUNTIME.length)
+    const project = this.remoteList.find((item) => hostOf(item.hostId) === host)
+    return project ? projectWorkspace(cli, environmentId, project.id, project.path) : null
+  }
+
+  /** Checks, or sets up, Claude Code's Fixly MCP server on an agent host. */
+  private async mcp(host: unknown, setup: boolean): Promise<Outcome> {
+    await this.settle()
+    const origin = this.config.origin
+    if (typeof host !== 'string' || !this.hostsView().some((item) => item.key === host)) return this.outcome(false, '找不到這台主機。')
+    if (!origin || !this.token) return this.outcome(false, '請先完成 Fixly 連線設定。')
+    const cli = orcaCli()
+    if (!cli) return this.outcome(false, '找不到 Orca CLI。')
+    this.hostChecks.set(host, { status: 'checking', detail: null })
+    this.publish()
+    let result: McpCheck
+    try {
+      const workspace = await this.hostWorkspace(host, cli)
+      if (!workspace) throw new RemoteError('這台主機上沒有可以執行設定的工作區。')
+      const environmentId = host === 'local' ? null : host.slice(RUNTIME.length)
+      const url = `${origin}/mcp`
+      result = setup
+        ? await setupFixlyMcp(cli, environmentId, workspace, url, this.token)
+        : await checkFixlyMcp(cli, environmentId, workspace, url)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '未知的錯誤'
+      this.hostChecks.set(host, { status: 'error', detail: message })
+      this.publish()
+      return this.outcome(false, `無法${setup ? '設定' : '檢查'} Fixly MCP：${message}`)
+    }
+    this.hostChecks.set(host, { status: result.status, detail: result.detail })
+    this.publish()
+    const messages: Record<McpCheck['status'], string> = {
+      ok: setup ? '已設定 Fixly MCP，連線正常。' : 'Fixly MCP 連線正常。',
+      failed: `Fixly MCP 已設定，但連不上 Fixly（${result.detail ?? '未知原因'}）。請確認這台主機能連到 ${origin}。`,
+      missing: '這台主機的 Claude Code 還沒有設定 Fixly MCP。',
+      other: `這台主機的 Fixly MCP 指向另一個網址（${result.detail ?? ''}），按「設定」會改為目前的 Fixly。`
+    }
+    return this.outcome(result.status === 'ok', messages[result.status])
+  }
+
+  private async openWorkspace(projectId: unknown, cardId: unknown): Promise<Outcome> {
+    const run = this.findRun(projectId, cardId)
+    if (!run) return this.outcome(false, '找不到這張卡片的工作區紀錄。')
+    if (run.remote) {
+      const cli = orcaCli()
+      if (!cli) return this.outcome(false, '找不到 Orca CLI，無法開啟遠端工作區。')
+      try {
+        await activateRemoteWorkspace(cli, run.remote.environmentId, run.workspaceId)
+        return this.outcome(true, '已請遠端 Orca 開啟這個工作區。')
+      } catch {
+        return this.outcome(false, '無法開啟遠端工作區，它可能已被移除或主機未連線。')
+      }
+    }
+    try {
+      await this.orca.host.call('workspace.open', { workspaceId: run.workspaceId })
+      return this.outcome(true, null)
+    } catch {
+      return this.outcome(false, '無法開啟工作區，它可能已被移除。')
+    }
+  }
+
+  private async forgetRun(projectId: unknown, cardId: unknown): Promise<Outcome> {
+    const run = this.findRun(projectId, cardId)
+    if (run) {
+      delete this.runs[runKey(run.projectId, run.cardId)]
+      await this.saveRuns()
+      this.publish()
+    }
+    return this.outcome(true, null)
+  }
+
+  private findRun(projectId: unknown, cardId: unknown): Run | null {
+    const project = positiveId(projectId)
+    const card = positiveId(cardId)
+    return project === null || card === null ? null : (this.runs[runKey(project, card)] ?? null)
+  }
+
+  private async saveRuns(): Promise<void> {
+    if (this.config.origin) await this.orca.storage.set(runsKey(this.config.origin), this.runs)
+  }
+
+  // ---- Agent launches ------------------------------------------------------
+
+  /** Orca does not wait for this hook: it only notes the workspace a card's branch got. */
+  private workspaceCreated(event: PluginHooks['workspace.create.after']['event']): void {
+    for (const launch of this.liveLaunches()) {
+      if (launch.branch.test(event.branch)) launch.workspaceIds.add(event.workspaceId)
+    }
+  }
+
+  /**
+   * Runs before Orca starts any agent, so it must decide quickly and leave
+   * every launch this plugin did not start untouched.
+   */
+  private guardLaunch(
+    event: PluginHooks['agent.launch.before']['event'],
+    next: (event?: PluginHooks['agent.launch.before']['event']) => HookContinue
+  ): HookContinue | void {
+    const ours =
+      this.liveLaunches().find(
+        (launch) =>
+          event.command.includes(launch.marker) || (event.workspaceId !== null && launch.workspaceIds.has(event.workspaceId))
+      ) ??
+      // A folder launch sends its prompt after the agent starts; while one is in flight, a folder launch of the same agent is it.
+      (event.workspaceKind === 'folder' ? this.folderLaunches.find((launch) => launch.settings.agent === event.agent) : undefined)
+    if (!ours) return
+    // The card's own project decides the permissions and the model.
+    const mode = ours.settings.permissions
+    const choice = choiceOf(ours.settings)
+    const permitted = mode === 'inherit' ? event.command : withPermissionMode(event.command, event.agent, mode)
+    const command = withAgentChoice(permitted, event.agent, choice)
+    if (command === event.command) return
+    const label = choiceLabel(choice)
+    this.orca.log(`set ${mode} permission mode${label ? ` and ${label}` : ''} for an agent started for a Fixly card`)
+    return next({ ...event, command })
+  }
+
+  private codexModelList: { at: number; options: ModelOption[] } | null = null
+
+  /** Codex's model list on this computer, read again every few minutes. */
+  private codexModels(): ModelOption[] {
+    if (!this.codexModelList || Date.now() - this.codexModelList.at > FULL_REFRESH_MS) {
+      this.codexModelList = { at: Date.now(), options: codexModels() }
+    }
+    return this.codexModelList.options
+  }
+
+  private liveLaunches(): Launch[] {
+    const now = Date.now()
+    for (const [key, launch] of this.launches) {
+      if (launch.until < now) this.launches.delete(key)
+    }
+    return [...this.launches.values()]
+  }
+
+  // ---- Agent status --------------------------------------------------------
+
+  private async agentChanged(payload: PluginEvents['agent.status.changed']): Promise<void> {
+    if (!payload.terminalId) return
+    const run = Object.values(this.runs).find((item) => item.terminalId === payload.terminalId)
+    if (!run || run.state === payload.state) return
+    run.state = payload.state
+    await this.saveRuns()
+    this.publish()
+    const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
+    if (payload.state === 'done') void this.notify('Fixly：agent 已完成', label)
+    if (payload.state === 'blocked' || payload.state === 'waiting') void this.notify('Fixly：agent 需要你回應', label)
+    if (payload.state === 'done') void this.drainQueue()
+  }
+
+  // ---- Output --------------------------------------------------------------
+
+  private waitingCount(): number {
+    let total = 0
+    for (const [projectId, cards] of this.cards) {
+      total += cards.filter((card) => !this.activeRun(projectId, card.id)).length
+    }
+    return total
+  }
+
+  private activeRun(projectId: number, cardId: number): boolean {
+    const run = this.runs[runKey(projectId, cardId)]
+    return Boolean(run && run.state !== 'done')
+  }
+
+  private summary(): string {
+    if (this.connection.state === 'error') return `Fixly：${this.connection.message ?? '連線失敗'}`
+    if (this.connection.state === 'unconfigured') return `Fixly：${this.connection.message ?? '尚未設定'}`
+    return `Fixly：${this.waitingCount()} 張卡片等待處理`
+  }
+
+  state(): PanelState {
+    const origin = this.config.origin
+    const projects = this.projects.map((project) => {
+      const mapped = this.mapping[String(project.id)]
+      const key = mapped ? projectKey(mapped.orcaProjectId, mapped.hostId) : null
+      const orcaProject = key ? this.orcaProjects.find((item) => item.key === key) : undefined
+      return {
+      projectId: project.id,
+      name: project.name,
+      role: project.role,
+      settings: copySettings(this.settingsFor(project.id)),
+      orcaProjectKey: key,
+      orcaProjectLabel: mapped ? (orcaProject?.label ?? `${mapped.orcaProjectId}（${hostLabel(mapped.hostId)}）`) : null,
+      orcaProjectMissing: Boolean(mapped && !orcaProject),
+      cards: (this.cards.get(project.id) ?? [])
+        .filter((card) => !this.activeRun(project.id, card.id))
+        .slice(0, 100)
+        .map((card) => ({
+          ...card,
+          url: origin ? cardUrl(origin, project.id, card.id) : '',
+          queued: this.queue.some((item) => item.projectId === project.id && item.cardId === card.id)
+        }))
+      }
+    })
+    const runs: RunView[] = Object.values(this.runs)
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .map((run) => {
+        // The waiting list holds unclaimed cards, so a card still in it has
+        // not been claimed yet: the agent is starting, asking, or cannot reach Fixly.
+        const waiting = this.cards.get(run.projectId)
+        const listed = waiting?.find((card) => card.id === run.cardId)
+        return {
+        projectId: run.projectId,
+        cardId: run.cardId,
+        key: run.key ?? listed?.key ?? null,
+        claimed: waiting ? !listed : null,
+        blocked: Boolean(run.blocked),
+        title: run.title,
+        workspaceId: run.workspaceId,
+        agent: run.agent,
+        choice: run.choice ?? null,
+        state: run.state,
+        isolation: run.isolation,
+        remote: Boolean(run.remote),
+        startedAt: run.startedAt,
+        url: origin ? cardUrl(origin, run.projectId, run.cardId) : ''
+        }
+      })
+    return {
+      serverInput: this.config.serverInput,
+      server: origin,
+      serverProblem: this.config.serverProblem,
+      hasToken: Boolean(this.token),
+      secretsAvailable: this.secretsAvailable,
+      connection: { ...this.connection },
+      codexModels: this.codexModels(),
+      maxAgents: this.config.maxAgents,
+      hosts: this.hostsView(),
+      remoteProjects: this.config.remoteProjects,
+      projects,
+      orcaProjects: this.orcaProjects.map(({ key, label }) => ({ key, label })),
+      runs
+    }
+  }
+
+  private outcome(ok: boolean, message: string | null): Outcome {
+    return { ok, message, state: this.state() }
+  }
+
+  private publish(): void {
+    if (this.stopped) return
+    this.orca.panels.post('fixly.state', this.state())
+    void this.updateStatusBar()
+  }
+
+  private async updateStatusBar(): Promise<void> {
+    const waiting = this.waitingCount()
+    const needsPerson = Object.values(this.runs).some(
+      (run) => run.state === 'blocked' || run.state === 'waiting' || run.blocked
+    )
+    const state = this.connection.state
+    const tone =
+      state === 'error' ? 'danger' : needsPerson ? 'warning' : state === 'ok' && waiting > 0 ? 'accent' : 'neutral'
+    const text = state === 'ok' ? `Fixly ${waiting}` : state === 'error' ? 'Fixly 連線失敗' : 'Fixly 未設定'
+    try {
+      await this.orca.host.call('statusBar.update', { id: STATUS_ITEM, text, tone, tooltip: this.summary(), visible: true })
+    } catch {
+      // The status bar exists only in the desktop app.
+    }
+  }
+
+  private async notify(title: string, body: string): Promise<void> {
+    try {
+      await this.orca.host.call('notifications.show', { title: plainText(title, 80), body: plainText(body, 160) })
+    } catch {
+      // Notifications are a convenience; the panel shows the same thing.
+    }
+  }
+}
+
+let current: FixlyWorker | null = null
+
+export default function activate(orca: OrcaWorkerApi): void {
+  current = new FixlyWorker(orca)
+  current.start()
+}
+
+export async function deactivate(): Promise<void> {
+  await current?.stop()
+  current = null
+}

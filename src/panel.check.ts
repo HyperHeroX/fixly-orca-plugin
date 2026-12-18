@@ -1,0 +1,149 @@
+// `orca plugin check` renders the panel once per scenario, each with the worker
+// on a fresh host. No scenario reaches a network: without a stored token the
+// worker never calls Fixly, and the others stub the panel's requests.
+import { defineCheck } from 'orca/testing'
+import { sampleSettings, sampleState } from './fixtures.ts'
+
+const connected = sampleState()
+
+/** Two Fixly projects with different agents: one on this computer, one on an SSH host. */
+const twoProjects = sampleState({
+  projects: [
+    connected.projects[0],
+    {
+      projectId: 3,
+      name: 'ShopWeb',
+      role: 'PM',
+      settings: sampleSettings({
+        agent: 'codex',
+        choices: { claude: { model: '', effort: '' }, codex: { model: 'gpt-6-luna', effort: 'high' } },
+        permissions: 'inherit',
+        autoStart: false
+      }),
+      orcaProjectKey: 'ssh:dev|repo-9',
+      orcaProjectLabel: 'ShopWeb（SSH · /srv/repos/ShopWeb）',
+      orcaProjectMissing: false,
+      cards: []
+    }
+  ]
+})
+
+export default defineCheck({
+  unconfigured: {},
+  connected: {
+    requests: { 'fixly.state': () => connected }
+  },
+  running: {
+    requests: {
+      'fixly.state': () =>
+        sampleState({
+          runs: [
+            {
+              projectId: 1,
+              cardId: 7,
+              key: '#6',
+              claimed: true,
+              blocked: false,
+              title: '登入頁 CSRF 錯誤',
+              workspaceId: 'ws-1',
+              agent: 'claude',
+              choice: 'opus · high',
+              state: 'blocked',
+              isolation: 'worktree',
+              remote: false,
+              startedAt: 1_765_000_000_000,
+              url: 'https://fixly.test/projects/1/bugs/7'
+            }
+          ]
+        })
+    },
+    persisted: { plugin: { tab: 'runs' } }
+  },
+  unclaimed: {
+    requests: {
+      'fixly.state': () =>
+        sampleState({
+          runs: [
+            {
+              projectId: 1,
+              cardId: 4,
+              key: '#3',
+              claimed: false,
+              blocked: false,
+              title: '手機版按鈕太小',
+              workspaceId: 'ws-1',
+              agent: 'claude',
+              choice: 'opus · high',
+              state: 'working',
+              isolation: 'worktree',
+              remote: false,
+              startedAt: 1_765_000_000_000,
+              url: 'https://fixly.test/projects/1/bugs/4'
+            }
+          ]
+        })
+    },
+    persisted: { plugin: { tab: 'runs' } }
+  },
+  blocked: {
+    requests: {
+      'fixly.state': () =>
+        sampleState({
+          runs: [
+            {
+              projectId: 1,
+              cardId: 4,
+              key: '#3',
+              claimed: true,
+              blocked: true,
+              title: '手機版按鈕太小',
+              workspaceId: 'ws-1',
+              agent: 'claude',
+              choice: 'opus · high',
+              state: 'done',
+              isolation: 'folder',
+              remote: true,
+              startedAt: 1_765_000_000_000,
+              url: 'https://fixly.test/projects/1/bugs/4'
+            }
+          ]
+        })
+    },
+    persisted: { plugin: { tab: 'runs' } }
+  },
+  projects: {
+    requests: {
+      'fixly.state': () => twoProjects,
+      'fixly.focus': () => ({ projectIds: [3], label: 'ShopWeb（SSH · /srv/repos/ShopWeb）' })
+    },
+    events: [
+      { event: 'workspace.changed', payload: { context: { workspaceId: 'ws-3', branch: 'main', displayName: 'main', terminals: [] } } }
+    ]
+  },
+  /** The 專案 tab: shared settings, then each Fixly project with its own; the first is open. */
+  projectTab: {
+    requests: { 'fixly.state': () => twoProjects },
+    persisted: { plugin: { tab: 'projects' } }
+  },
+  /** The second project open: Codex with a model, and the warning for Orca's own arguments. */
+  projectTabSecond: {
+    requests: { 'fixly.state': () => twoProjects },
+    persisted: { plugin: { tab: 'projects', openProject: 3 } }
+  },
+  /** The gear button's view: only the address, the token and the hosts' Fixly MCP. */
+  settings: {
+    requests: { 'fixly.state': () => connected },
+    persisted: { plugin: { settingsOpen: true } }
+  },
+  /** A tab saved by 0.6 as 'settings' shows 待處理. */
+  oldSettingsTab: {
+    requests: { 'fixly.state': () => connected },
+    persisted: { plugin: { tab: 'settings' } }
+  },
+  failed: {
+    requests: {
+      'fixly.state': () =>
+        sampleState({ connection: { state: 'error', message: 'Fixly 拒絕了這個 API 權杖（無效或已撤銷），請重新輸入。', login: null, checkedAt: 1 } })
+    }
+  }
+})

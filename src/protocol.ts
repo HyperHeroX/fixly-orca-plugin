@@ -1,0 +1,180 @@
+// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
+
+export type ConnectionState = 'unconfigured' | 'checking' | 'ok' | 'error'
+
+/** Orca's own status names, plus `starting` before the agent reports any. */
+export type RunState = 'starting' | 'working' | 'blocked' | 'waiting' | 'done'
+
+export interface QueueCard {
+  id: number
+  /** The card's number as the board shows it (`#12`, `FX-12`); null on an older Fixly. */
+  key: string | null
+  title: string
+  listName: string
+  /** Milliseconds since the epoch, or null when Fixly did not say. */
+  created: number | null
+  comments: number
+  attachments: number
+  url: string
+  /** Waiting for a free agent slot, to be started automatically. */
+  queued: boolean
+}
+
+export type AgentName = 'claude' | 'codex'
+export type FinishMode = 'comment' | 'resolve'
+/** `auto`: Claude Code auto mode (risky actions and prompt injection blocked); `manual`: every action confirmed; `inherit`: Orca's own agent arguments. */
+export type PermissionSetting = 'auto' | 'manual' | 'inherit'
+
+/** How one Fixly project's cards are worked on: kept per Fixly server and project id. */
+// A type, not an interface: the worker stores it as JSON.
+export type ProjectSettings = {
+  agent: AgentName
+  /** Model and reasoning effort per agent; empty keeps the agent's own setting. */
+  choices: Record<AgentName, { model: string; effort: string }>
+  finish: FinishMode
+  permissions: PermissionSetting
+  /** New cards in this project are handed to an agent without a press. */
+  autoStart: boolean
+}
+
+/** A change to one project's settings: only the fields given change. */
+export interface ProjectSettingsChange {
+  agent?: AgentName
+  /** The model and/or effort of one agent; an empty string keeps that agent's own setting. */
+  choice?: { agent: AgentName; model?: string; effort?: string }
+  finish?: FinishMode
+  permissions?: PermissionSetting
+  autoStart?: boolean
+}
+
+export interface QueueProject {
+  projectId: number
+  name: string
+  /** The account's role in the project, when Fixly says (`list_projects`); null otherwise. */
+  role: string | null
+  settings: ProjectSettings
+  /** The Orca project (host and project) its cards are worked on in; null until the person picks one. */
+  orcaProjectKey: string | null
+  orcaProjectLabel: string | null
+  /** Mapped, but Orca no longer lists that project (removed, hidden or its host is not connected). */
+  orcaProjectMissing: boolean
+  cards: QueueCard[]
+}
+
+/** `worktree`: a new branch and worktree in a Git project; `folder`: the agent works in a folder project as is. */
+export type Isolation = 'worktree' | 'folder'
+
+export interface RunView {
+  projectId: number
+  cardId: number
+  /** The card's number as the board shows it; null when not known. */
+  key: string | null
+  /**
+   * Whether Fixly shows the card as claimed: false while the agent has not yet
+   * called claim_card, null when the card lists have not been read.
+   */
+  claimed: boolean | null
+  /** Marked 無法處理 in Fixly (by the agent or a person) and not resumed yet. */
+  blocked: boolean
+  title: string
+  workspaceId: string
+  agent: string
+  /** The model and reasoning effort it was started with, when chosen. */
+  choice: string | null
+  state: RunState
+  isolation: Isolation
+  /** Started on a remote Orca server (an SSH host). */
+  remote: boolean
+  startedAt: number
+  url: string
+}
+
+/** A model to pick: what is passed to the agent, and its name. */
+export interface ModelOption {
+  value: string
+  label: string
+}
+
+export interface OrcaProjectOption {
+  /** `<host>|<project id>`: the same project can be set up on this computer and on SSH hosts. */
+  key: string
+  /** Name, plus the host and path when it is not on this computer, and whether it is a folder. */
+  label: string
+}
+
+/** A host agents run on, and whether its Claude Code can reach Fixly through MCP. */
+export interface HostView {
+  /** `local`, or `runtime:<environment id>` for a remote Orca server. */
+  key: string
+  label: string
+  status: 'unknown' | 'checking' | 'ok' | 'failed' | 'missing' | 'other' | 'error'
+  detail: string | null
+}
+
+export interface Focus {
+  /** Fixly projects mapped to the Orca project of the focused workspace. */
+  projectIds: number[]
+  /** That Orca project's label, or null when no workspace is focused or it is not known. */
+  label: string | null
+}
+
+export interface PanelState {
+  /** What Settings holds, as typed. */
+  serverInput: string
+  /** The origin the token is sent to, or null when the address is missing or refused. */
+  server: string | null
+  serverProblem: string | null
+  hasToken: boolean
+  /** False when this computer has no OS key store, so no token can be kept. */
+  secretsAvailable: boolean
+  connection: { state: ConnectionState; message: string | null; login: string | null; checkedAt: number | null }
+  /** Codex's own model list on this computer, for the picker. */
+  codexModels: ModelOption[]
+  /** How many agents may work on cards at once, over every project; more wait in the queue. */
+  maxAgents: number
+  hosts: HostView[]
+  /** Projects on paired remote Orca servers are listed through the `orca` CLI. */
+  remoteProjects: boolean
+  projects: QueueProject[]
+  orcaProjects: OrcaProjectOption[]
+  runs: RunView[]
+}
+
+export interface Outcome {
+  ok: boolean
+  message: string | null
+  state: PanelState
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'fixly.state': { output: PanelState }
+    'fixly.refresh': { output: Outcome }
+    /** Saves the Fixly address (normalized) to Settings. */
+    'fixly.setServer': { input: { url: string }; output: Outcome }
+    /** Checks the token against the configured Fixly and keeps it only if Fixly accepts it. */
+    'fixly.setToken': { input: { token: string }; output: Outcome }
+    'fixly.clearToken': { output: Outcome }
+    /** Forgets the address and everything kept for it: token, cursor, project mapping and runs. */
+    'fixly.forgetServer': { output: Outcome }
+    'fixly.mapProject': { input: { projectId: number; orcaProjectKey: string | null }; output: Outcome }
+    /** Changes one Fixly project's agent settings. */
+    'fixly.projectSettings': { input: { projectId: number; change: ProjectSettingsChange }; output: Outcome }
+    /** Which Fixly projects belong to the focused Orca workspace. */
+    'fixly.focus': { input: { workspaceId: string | null }; output: Focus }
+    /** Creates a workspace for the card and starts the agent there. */
+    'fixly.start': { input: { projectId: number; cardId: number }; output: Outcome }
+    /** Queues every waiting card of a project; they start as agent slots free up. */
+    'fixly.startAll': { input: { projectId: number }; output: Outcome }
+    /** Checks whether Claude Code on a host has a working Fixly MCP server. */
+    'fixly.mcpCheck': { input: { host: string }; output: Outcome }
+    /** Sets up the Fixly MCP server for Claude Code on a host, with the plugin's token. */
+    'fixly.mcpSetup': { input: { host: string }; output: Outcome }
+    'fixly.openWorkspace': { input: { projectId: number; cardId: number }; output: Outcome }
+    'fixly.forgetRun': { input: { projectId: number; cardId: number }; output: Outcome }
+  }
+  interface PluginPanelEvents {
+    /** Posted to every open panel whenever anything it shows changes. */
+    'fixly.state': PanelState
+  }
+}

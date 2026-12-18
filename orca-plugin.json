@@ -1,0 +1,169 @@
+{
+  "manifestVersion": 2,
+  "id": "fixly",
+  "publisher": "hyperherox",
+  "name": "Fixly",
+  "version": "0.8.0",
+  "description": "在側邊欄列出 Fixly 待處理的卡片，按一下就為卡片開工作區並交給 agent 處理。",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/HyperHeroX/fixly-orca-plugin",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "fixly",
+        "title": "Fixly",
+        "icon": "bug",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "fixly.refresh",
+        "title": "Fixly：重新整理待處理卡片"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "queue",
+        "text": "Fixly",
+        "icon": "bug",
+        "tooltip": "Fixly 待處理卡片（按一下重新整理）",
+        "command": "fixly.refresh"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before"
+      },
+      {
+        "event": "workspace.create.after"
+      }
+    ],
+    "settings": [
+      {
+        "key": "serverUrl",
+        "title": "Fixly 網址",
+        "description": "Fixly 網站的位址，只接受 https（本機開發可用 http://localhost）。更換網址後要重新輸入 API 權杖。",
+        "type": "string",
+        "default": "",
+        "maxLength": 200,
+        "placeholder": "https://bug.example.com"
+      },
+      {
+        "key": "agent",
+        "title": "處理卡片的 agent（舊版共用設定）",
+        "description": "0.7.0 起改在 Fixly 面板的「專案」分頁為每個專案設定；這裡的值只在升級時作為既有專案的初始值。",
+        "type": "string",
+        "default": "claude",
+        "enum": ["claude", "codex"],
+        "enumLabels": ["Claude Code", "Codex"]
+      },
+      {
+        "key": "claudeModel",
+        "title": "Claude Code 的模型（舊版共用設定）",
+        "description": "以 --model 啟動，例如 fable、opus、sonnet、haiku 或完整的模型名稱；空白時使用 Claude Code 自己的設定。",
+        "type": "string",
+        "default": "",
+        "maxLength": 100,
+        "placeholder": "opus"
+      },
+      {
+        "key": "claudeEffort",
+        "title": "Claude Code 的思考能力（舊版共用設定）",
+        "description": "以 --effort 啟動。",
+        "type": "string",
+        "default": "default",
+        "enum": ["default", "low", "medium", "high", "xhigh", "max"],
+        "enumLabels": ["agent 預設", "低（low）", "中（medium）", "高（high）", "很高（xhigh）", "最高（max）"]
+      },
+      {
+        "key": "codexModel",
+        "title": "Codex 的模型（舊版共用設定）",
+        "description": "以 -m 啟動；空白時使用 Codex 自己的設定。",
+        "type": "string",
+        "default": "",
+        "maxLength": 100
+      },
+      {
+        "key": "codexEffort",
+        "title": "Codex 的思考能力（舊版共用設定）",
+        "description": "以 -c model_reasoning_effort 啟動。",
+        "type": "string",
+        "default": "default",
+        "enum": ["default", "low", "medium", "high", "xhigh", "max"],
+        "enumLabels": ["agent 預設", "低（low）", "中（medium）", "高（high）", "很高（xhigh）", "最高（max）"]
+      },
+      {
+        "key": "finish",
+        "title": "agent 完成後（舊版共用設定）",
+        "description": "預設只在卡片留下摘要，等人員審查後再結案。",
+        "type": "string",
+        "default": "comment",
+        "enum": ["comment", "resolve"],
+        "enumLabels": ["留言摘要，等人員結案", "直接結案（resolve_card）"]
+      },
+      {
+        "key": "agentPermissions",
+        "title": "agent 的權限（舊版共用設定）",
+        "description": "卡片內容由回報者撰寫。auto mode 讓 agent 自動執行一般動作，並擋下高風險動作與提示注入；為卡片啟動的 agent 一律移除略過權限的參數（例如 --dangerously-skip-permissions），除非選擇沿用 Orca 的參數。",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "manual", "inherit"],
+        "enumLabels": ["自動（auto mode，建議）", "每個動作都確認", "沿用 Orca 的 agent 參數"]
+      },
+      {
+        "key": "autoStart",
+        "title": "新卡片自動交給 agent（舊版共用設定）",
+        "description": "對應專案出現新卡片時，自動建立工作區並啟動 agent；超過同時處理上限的卡片會排隊。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "maxAgents",
+        "title": "最多同時處理的 agent 數",
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 8
+      },
+      {
+        "key": "remoteProjects",
+        "title": "列出遠端 Orca（SSH 主機）上的專案",
+        "description": "在 Orca 加入到 SSH 主機的專案存在該主機的遠端 Orca。開啟後外掛透過 Orca CLI 列出這些專案，並在遠端建立工作區、以外掛自己組的指令啟動 agent（不沿用遠端 Orca 的 agent 參數）。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "pollSeconds",
+        "title": "檢查新事件的間隔（秒）",
+        "type": "integer",
+        "default": 30,
+        "minimum": 15,
+        "maximum": 600
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:launch" },
+    { "kind": "agent:read" },
+    { "kind": "notifications:show" }
+  ]
+}
