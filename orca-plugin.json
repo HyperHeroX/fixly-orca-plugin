@@ -3,10 +3,11 @@
   "id": "fixly",
   "publisher": "hyperherox",
   "name": "Fixly",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "在側邊欄列出 Fixly 待處理的卡片，按一下就為卡片開工作區並交給 agent 處理。",
   "license": "Apache-2.0",
   "repository": "https://github.com/HyperHeroX/fixly-orca-plugin",
+  "homepage": "https://fixly.ing",
   "engines": {
     "orca": ">=1.4.259"
   },
@@ -55,11 +56,11 @@
       {
         "key": "serverUrl",
         "title": "Fixly 網址",
-        "description": "Fixly 網站的位址，只接受 https（本機開發可用 http://localhost）。更換網址後要重新輸入 API 權杖。",
+        "description": "Fixly 網站的位址，預設是官方網站 https://fixly.ing。只接受 https（本機開發可用 http://localhost）。更換網址後要重新輸入 API 權杖。",
         "type": "string",
-        "default": "",
+        "default": "https://fixly.ing",
         "maxLength": 200,
-        "placeholder": "https://bug.example.com"
+        "placeholder": "https://fixly.ing"
       },
       {
         "key": "agent",

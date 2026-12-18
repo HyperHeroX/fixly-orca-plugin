@@ -1,8 +1,8 @@
 # Fixly 的 Orca 外掛
 
-> **Fixly for Orca.** Fixly is a Trello-style bug board with an MCP server for AI agents. This plugin lists a Fixly server's waiting cards in Orca's right sidebar and hands each card to Claude Code or Codex in a workspace of its own. Install it from Orca's plugin page (search for "Fixly") or run `orca plugin install hyperherox.fixly`. You need an account on a Fixly server and an AI agent token from its administrator. The interface is in Traditional Chinese. Licensed under Apache-2.0.
+> **Fixly for Orca.** [Fixly](https://fixly.ing) is a Trello-style bug board with an MCP server for AI agents. This plugin lists your Fixly projects' waiting cards in Orca's right sidebar and hands each card to Claude Code or Codex in a workspace of its own. Install it from Orca's plugin page (search for "Fixly") or run `orca plugin install hyperherox.fixly`. You need a Fixly account and an AI agent token from your Fixly administrator. The interface is in Traditional Chinese. Licensed under Apache-2.0.
 
-把 Fixly 與 Orca 串成自動化：客戶在 Fixly 回報新卡片，外掛自動為卡片開新的工作區（Git 分支與 worktree），並在其中以 auto mode 啟動 Claude Code（或 Codex），由它透過 Fixly 的 MCP 工具認領、讀取、修正並留言回報，全程不需要人按按鈕或逐項確認。右側欄面板列出待處理（無人領取、未結案）的卡片與處理進度，也可以手動「交給 agent」或「全部交給 agent」。
+把 [Fixly](https://fixly.ing) 與 Orca 串成自動化：客戶在 Fixly 回報新卡片，外掛自動為卡片開新的工作區（Git 分支與 worktree），並在其中以 auto mode 啟動 Claude Code（或 Codex），由它透過 Fixly 的 MCP 工具認領、讀取、修正並留言回報，全程不需要人按按鈕或逐項確認。右側欄面板列出待處理（無人領取、未結案）的卡片與處理進度，也可以手動「交給 agent」或「全部交給 agent」。
 
 需要 Orca 1.4.259 以上。Orca 的「任務供應商」頁目前不開放外掛加入（外掛規格的 `taskSources` 仍保留中，見 [stablyai/orca#26281](https://github.com/stablyai/orca/issues/26281)），所以以側邊欄面板呈現。
 
@@ -20,7 +20,7 @@
 
    開發 Fixly 外掛時，可以用 `orca plugin dev load <外掛資料夾>` 以開發模式載入（代號是 `local.fixly`）。
 3. 打開 Orca 右側欄的 Fixly 面板，按標題列「重新整理」旁的齒輪按鈕（設定）。設定只放連線與 MCP：
-   - 輸入 Fixly 網址（例如 `https://bug.example.com`）並儲存。
+   - 確認 Fixly 網址：預設是官方網站 `https://fixly.ing`，使用其他 Fixly 網站時改成它的網址並儲存。
    - 貼上權杖。外掛會先向 Fixly 驗證，通過才保存；連上後顯示 Fixly 身分。
    - 要換到另一個 Fixly 時，按「清除這個網址的連線設定」會一併移除權杖、專案對應、各專案設定與紀錄。
    - 在「agent 主機的 Fixly MCP」為每台會執行 agent 的主機（本機、各遠端 Orca）按「設定 Fixly MCP」：外掛用自己的權杖替該主機的 Claude Code 加入 Fixly MCP，並檢查能否連線。不必再自己執行 `claude mcp add`。

@@ -696,7 +696,7 @@ function SettingsView(current: PanelState) {
             label="Fixly 網址"
             labelHidden
             value={read(serverDraft) ?? current.serverInput}
-            placeholder="https://bug.example.com"
+            placeholder="https://fixly.ing"
             maxLength={200}
             disabled={working}
             onChange={(value) => set(serverDraft, value)}
