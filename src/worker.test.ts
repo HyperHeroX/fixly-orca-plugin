@@ -782,7 +782,7 @@ test('sets up Fixly MCP on a host without the token reaching the screen or the s
       return {
         terminal: {
           tail: sent
-            ? ['FIXLY-MCP-READY', 'FIXLY-MCP Status: ✓ Connected', `FIXLY-MCP URL: ${ORIGIN}/mcp`, 'FIXLY-MCP-END']
+            ? ['FIXLY-MCP-READY', 'FIXLY-MCP Added', 'FIXLY-MCP Status: ✓ Connected', `FIXLY-MCP URL: ${ORIGIN}/mcp`, 'FIXLY-MCP-END']
             : ['FIXLY-MCP-READY']
         }
       }
@@ -815,13 +815,49 @@ test('sets up Fixly MCP on a host without the token reaching the screen or the s
   const create = calls.find((call) => call[0] === 'terminal' && call[1] === 'create') as string[]
   assert.equal(create[create.indexOf('--worktree') + 1], 'identity:wt2:local:abc')
   const script = create[create.indexOf('--command') + 1]
-  assert.match(script, /read -rs FIXLY_MCP_TOKEN/)
+  assert.ok(script.includes('if IFS= read -rs FIXLY_MCP_TOKEN && [ -n "$FIXLY_MCP_TOKEN" ]; then claude mcp remove'))
   assert.match(script, /claude mcp add --scope user --transport http fixly 'https:\/\/fixly\.test\/mcp'/)
   assert.ok(!script.includes(TOKEN))
   const send = calls.find((call) => call[0] === 'terminal' && call[1] === 'send') as string[]
   assert.equal(send[send.indexOf('--text') + 1], TOKEN)
   assert.ok(calls.some((call) => call[0] === 'terminal' && call[1] === 'close'))
   assert.deepEqual(worker.refusals, [])
+})
+
+test('host removal works without a server or token, checks the exit marker and never sends credentials', async () => {
+  const calls: string[][] = []
+  let success = false
+  main.useOrcaCli(async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'environment') return { environments: [] }
+    if (args[1] === 'create') return { terminal: { handle: 'term_remove' } }
+    if (args[1] === 'read') return { terminal: { tail: success ? ['FIXLY-MCP Removed', 'FIXLY-MCP-END'] : ['FIXLY-MCP-END'] } }
+    if (args[1] === 'close') return {}
+    throw new RemoteError('unexpected command')
+  })
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      'project.list': { projects: [], truncated: false },
+      'workspace.list': {
+        workspaces: [{ id: 'identity:wt2:local:abc', kind: 'worktree', name: 'main', projectId: 'repo-1', path: 'E:/repo', branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'statusBar.update': { ok: true }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  assert.equal((await worker.request('fixly.mcpRemove', { host: 'runtime:unknown' })).ok, false)
+  assert.equal((await worker.request('fixly.mcpRemove', { host: 'local' })).ok, false)
+  success = true
+  const result = await worker.request('fixly.mcpRemove', { host: 'local' })
+  assert.equal(result.ok, true)
+  assert.equal(result.state.hosts.find((item) => item.key === 'local')?.status, 'missing')
+  const scripts = calls.filter(args => args[1] === 'create').map(args => args[args.indexOf('--command') + 1])
+  assert.equal(scripts.length, 2)
+  assert.ok(scripts.every(script => script.startsWith('claude mcp remove --scope user fixly ') && !script.includes('mcp add')))
+  assert.equal(calls.filter(args => args[1] === 'close').length, 2)
+  assert.equal(calls.some(args => args[1] === 'send'), false)
 })
 
 // ---- Per-project settings (0.7.0) ---------------------------------------------

@@ -6,7 +6,9 @@
 
 **Fixly for Orca** lets customers report a problem in their own words and attach screenshots without learning GitHub Issues. With automatic processing enabled, Orca opens a separate workspace for each new report, hands it to Claude Code or Codex to investigate and fix, and posts the result on the original card. Customers can follow the conversation right where they reported the problem.
 
-Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. You need a Fixly account and an agent token from your Fixly administrator. The plugin panel uses Traditional Chinese. Licensed under Apache-2.0.
+Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. You need a Fixly account and an agent token from your Fixly administrator. Choose **English** at the top of the sidebar. Choose **繁中** to switch back. Orca remembers the panel language. Licensed under Apache-2.0.
+
+**Removing access.** Before clearing the plugin token, forgetting a server or uninstalling, go to **Settings → Fixly MCP on agent hosts**. For each configured local or remote host, choose **Remove Fixly MCP**, verify the host name and confirm. This runs `claude mcp remove --scope user fixly` on that host, deleting the user-scope entry and its bearer token from `~/.claude.json`. It also removes an entry pointing to a different URL. Other hosts and the plugin’s own token are unaffected. If a host is offline, reconnect it or run the same command there. Clearing plugin credentials alone leaves these copies in place. Revoke unused tokens in Fixly Admin.
 
 需要 Orca 1.4.259 以上。Orca 的「任務供應商」頁目前不開放外掛加入（外掛規格的 `taskSources` 仍保留中，見 [stablyai/orca#26281](https://github.com/stablyai/orca/issues/26281)），所以以側邊欄面板呈現。
 
@@ -26,7 +28,9 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. You need
 3. 打開 Orca 右側欄的 Fixly 面板，按標題列「重新整理」旁的齒輪按鈕（設定）。設定只放連線與 MCP：
    - 確認 Fixly 網址：預設是官方網站 `https://fixly.ing`，使用其他 Fixly 網站時改成它的網址並儲存。
    - 貼上權杖。外掛會先向 Fixly 驗證，通過才保存；連上後顯示 Fixly 身分。
-   - 要換到另一個 Fixly 時，按「清除這個網址的連線設定」會一併移除權杖、專案對應、各專案設定與紀錄。
+   - 側邊欄上方的「English」與「繁中」可切換介面語言，外掛會記住選擇。
+   - 清除權杖、切換伺服器或解除安裝前，在「設定」的各台主機按「移除 Fixly MCP」，確認主機名稱後再移除。這會執行 `claude mcp remove --scope user fixly`，刪除該主機 `~/.claude.json` 的使用者層級 `fixly` 設定和權杖，即使它指向其他網址。離線主機可重新連線後操作，或在該主機自行執行相同指令。
+   - 「清除這個網址的連線設定」會清除外掛的權杖、專案對應、各專案設定與紀錄。各主機的 MCP 設定需另外移除，清除後仍可操作。請到 Fixly 管理頁撤銷不再使用的權杖。
    - 在「agent 主機的 Fixly MCP」為每台會執行 agent 的主機（本機、各遠端 Orca）按「設定 Fixly MCP」：外掛用自己的權杖替該主機的 Claude Code 加入 Fixly MCP，並檢查能否連線。不必再自己執行 `claude mcp add`。
 
    按右上角的「關閉設定」或再按一次齒輪，就回到分頁。

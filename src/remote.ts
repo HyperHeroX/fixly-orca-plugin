@@ -341,13 +341,22 @@ export async function setupFixlyMcp(
   const quotedUrl = shellQuote(url)
   const script = [
     ECHO_READY,
-    'IFS= read -rs FIXLY_MCP_TOKEN',
-    'claude mcp remove --scope user fixly >/dev/null 2>&1',
-    `claude mcp add --scope user --transport http fixly ${quotedUrl} --header "Authorization: Bearer $FIXLY_MCP_TOKEN" >/dev/null 2>&1`,
+    'if IFS= read -rs FIXLY_MCP_TOKEN && [ -n "$FIXLY_MCP_TOKEN" ]; then ' +
+      'claude mcp remove --scope user fixly >/dev/null 2>&1; ' +
+      `claude mcp add --scope user --transport http fixly ${quotedUrl} --header "Authorization: Bearer $FIXLY_MCP_TOKEN" >/dev/null 2>&1 ` +
+      '&& echo "FIXLY-""MCP Added"; fi',
     'unset FIXLY_MCP_TOKEN',
     STATUS_LINES,
     ECHO_END
   ].join('; ')
   const lines = await runHostScript(run, environmentId, workspaceId, script, token)
+  if (!lines.includes('Added')) throw new RemoteError('設定失敗，請確認主機使用 Bash 且已安裝 Claude Code。')
   return readMcpLines(lines, url)
+}
+
+/** Explicit host cleanup must still work after the plugin credentials have been cleared. */
+export async function removeFixlyMcp(run: CliRun, environmentId: string | null, workspaceId: string): Promise<void> {
+  const script = 'claude mcp remove --scope user fixly >/dev/null 2>&1 && echo "FIXLY-""MCP Removed"; ' + ECHO_END
+  const lines = await runHostScript(run, environmentId, workspaceId, script)
+  if (!lines.includes('Removed')) throw new RemoteError('移除失敗。請確認已安裝 Claude Code，且使用者層級有 fixly 設定。')
 }

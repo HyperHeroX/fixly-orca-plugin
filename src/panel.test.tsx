@@ -352,6 +352,50 @@ test('the gear button opens the connection settings in place of the tabs, and cl
   assert.deepEqual(view.refusals, [])
 })
 
+test('English sidebar confirms cleanup for the selected remote host, including after forgetting credentials', async () => {
+  const requests: unknown[] = []
+  const current = sampleState({ hasToken: false, server: null, hosts: [
+    { key: 'runtime:env-1', label: '遠端 Orca build-box', status: 'unknown', detail: null }
+  ] })
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => current,
+    'fixly.mcpRemove': input => {
+      requests.push(input)
+      return { ok: true, state: current, message: '已移除這台主機的使用者層級 Fixly MCP 與該處的權杖。' }
+    }
+  } }) })
+  await view.press({ role: 'button', text: 'English' })
+  await view.press({ role: 'button', label: 'Settings' })
+  assert.ok(view.find({ text: 'Remote Orca build-box' }))
+  await view.press({ role: 'button', text: 'Remove Fixly MCP' })
+  await view.press({ role: 'button', text: 'Cancel' })
+  assert.deepEqual(requests, [])
+  await view.press({ role: 'button', text: 'Remove Fixly MCP' })
+  await view.press({ role: 'button', text: 'Confirm removal' })
+  assert.deepEqual(requests, [{ host: 'runtime:env-1' }])
+  assert.ok(view.find({ text: 'Removed the user-scope Fixly MCP entry and its token from this host.' }))
+  await view.press({ role: 'button', text: '繁中' })
+  assert.ok(view.find({ text: '移除 Fixly MCP' }))
+  assert.deepEqual(view.errors, [])
+})
+
+test('removing plugin credentials warns about separate MCP entries before clearing', async () => {
+  const current = sampleState()
+  const cleared: string[] = []
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => current,
+    'fixly.clearToken': () => { cleared.push('token'); return { ok: true, state: current, message: null } },
+    'fixly.forgetServer': () => { cleared.push('server'); return { ok: true, state: current, message: null } }
+  } }) })
+  await view.press({ role: 'button', label: '設定' })
+  await view.press({ role: 'button', text: '移除權杖' })
+  await view.press({ role: 'button', text: '取消' })
+  await view.press({ role: 'button', text: '清除這個網址的連線設定' })
+  assert.deepEqual(cleared, [])
+  await view.press({ role: 'button', text: '仍要清除' })
+  assert.deepEqual(cleared, ['server'])
+})
+
 test('a tab saved as 設定 by an older version shows 待處理', async () => {
   view = await mount(panel, {
     host: mockHost({ requests: { 'fixly.state': () => sampleState() } }),

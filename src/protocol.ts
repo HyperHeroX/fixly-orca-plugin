@@ -170,6 +170,8 @@ declare module 'orca' {
     'fixly.mcpCheck': { input: { host: string }; output: Outcome }
     /** Sets up the Fixly MCP server for Claude Code on a host, with the plugin's token. */
     'fixly.mcpSetup': { input: { host: string }; output: Outcome }
+    /** Removes only the selected host's user-scope fixly entry. */
+    'fixly.mcpRemove': { input: { host: string }; output: Outcome }
     'fixly.openWorkspace': { input: { projectId: number; cardId: number }; output: Outcome }
     'fixly.forgetRun': { input: { projectId: number; cardId: number }; output: Outcome }
   }

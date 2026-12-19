@@ -9,7 +9,8 @@
 // - Every request goes to `<origin>/mcp` over https (http only on loopback),
 //   without following redirects (src/fixly.ts).
 // - Nothing written by a reporter reaches the agent's prompt (src/prompt.ts).
-// - Agents start only from a press in the panel, never from an event.
+// - Mapped projects can start agents on new cards (autoStart defaults to true)
+//   or from a manual request in the panel.
 // - Agents started for a card keep their permission checks: arguments that
 //   switch them off are removed from those launches (src/launch.ts), unless
 //   the person chose to keep Orca's own agent arguments.
@@ -64,6 +65,7 @@ import {
   RemoteError,
   remoteTerminalOpen,
   setupFixlyMcp,
+  removeFixlyMcp,
   startRemoteTerminal,
   type CliRun,
   type McpCheck
@@ -293,8 +295,9 @@ class FixlyWorker {
       handle('fixly.projectSettings', async ({ projectId, change }) => this.changeProjectSettings(projectId, change)),
       handle('fixly.start', async ({ projectId, cardId }) => this.startCard(projectId, cardId)),
       handle('fixly.startAll', async ({ projectId }) => this.startAll(projectId)),
-      handle('fixly.mcpCheck', async ({ host }) => this.mcp(host, false)),
-      handle('fixly.mcpSetup', async ({ host }) => this.mcp(host, true)),
+      handle('fixly.mcpCheck', async ({ host }) => this.mcp(host, 'check')),
+      handle('fixly.mcpSetup', async ({ host }) => this.mcp(host, 'setup')),
+      handle('fixly.mcpRemove', async ({ host }) => this.mcp(host, 'remove')),
       handle('fixly.openWorkspace', async ({ projectId, cardId }) => this.openWorkspace(projectId, cardId)),
       handle('fixly.forgetRun', async ({ projectId, cardId }) => this.forgetRun(projectId, cardId)),
       orca.commands.register('fixly.refresh', async () => {
@@ -1119,12 +1122,13 @@ class FixlyWorker {
     return project ? projectWorkspace(cli, environmentId, project.id, project.path) : null
   }
 
-  /** Checks, or sets up, Claude Code's Fixly MCP server on an agent host. */
-  private async mcp(host: unknown, setup: boolean): Promise<Outcome> {
+  private async mcp(host: unknown, action: 'check' | 'setup' | 'remove'): Promise<Outcome> {
     await this.settle()
     const origin = this.config.origin
     if (typeof host !== 'string' || !this.hostsView().some((item) => item.key === host)) return this.outcome(false, '找不到這台主機。')
-    if (!origin || !this.token) return this.outcome(false, '請先完成 Fixly 連線設定。')
+    if (this.hostChecks.get(host)?.status === 'checking') return this.outcome(false, '這台主機正在處理其他要求。')
+    const setup = action === 'setup'
+    if (action !== 'remove' && (!origin || !this.token)) return this.outcome(false, '請先完成 Fixly 連線設定。')
     const cli = orcaCli()
     if (!cli) return this.outcome(false, '找不到 Orca CLI。')
     this.hostChecks.set(host, { status: 'checking', detail: null })
@@ -1134,6 +1138,13 @@ class FixlyWorker {
       const workspace = await this.hostWorkspace(host, cli)
       if (!workspace) throw new RemoteError('這台主機上沒有可以執行設定的工作區。')
       const environmentId = host === 'local' ? null : host.slice(RUNTIME.length)
+      if (action === 'remove') {
+        await removeFixlyMcp(cli, environmentId, workspace)
+        this.hostChecks.set(host, { status: 'missing', detail: null })
+        this.publish()
+        return this.outcome(true, '已移除這台主機的使用者層級 Fixly MCP 與該處的權杖。')
+      }
+      if (!origin || !this.token || origin !== this.config.origin) throw new RemoteError('請先完成 Fixly 連線設定。')
       const url = `${origin}/mcp`
       result = setup
         ? await setupFixlyMcp(cli, environmentId, workspace, url, this.token)
@@ -1142,7 +1153,7 @@ class FixlyWorker {
       const message = error instanceof Error ? error.message : '未知的錯誤'
       this.hostChecks.set(host, { status: 'error', detail: message })
       this.publish()
-      return this.outcome(false, `無法${setup ? '設定' : '檢查'} Fixly MCP：${message}`)
+      return this.outcome(false, `無法${action === 'remove' ? '移除' : setup ? '設定' : '檢查'} Fixly MCP：${message}`)
     }
     this.hostChecks.set(host, { status: result.status, detail: result.detail })
     this.publish()

@@ -1,0 +1,106 @@
+// Only translate plugin diagnostics. Leave project names, card text and upstream details intact.
+const messages: Record<string, string> = {
+  '開發者': 'Developer',
+  '客戶': 'Customer',
+  '租戶管理者': 'Tenant administrator',
+  '管理員': 'Administrator',
+  '請先設定 Fixly 網址。': 'Set your Fixly URL first.',
+  '請輸入 Fixly 的 API 權杖。': 'Enter your Fixly API token.',
+  '和 Fixly 連線時發生未預期的錯誤。': 'Unexpected error connecting to Fixly.',
+  'Fixly 權杖失效': 'Fixly token expired',
+  '請在 Fixly 面板的「設定」重新輸入 API 權杖。': 'Enter your API token again in Fixly settings.',
+  '網址格式不正確。': 'Invalid URL.',
+  '網址已儲存。這個網址還沒有權杖，請輸入 API 權杖。': 'URL saved. Enter an API token for this URL.',
+  'API 權杖格式不正確：應為 fixly_ 開頭加 64 個十六進位字元。': 'Enter a token starting with fixly_ followed by 64 hexadecimal characters.',
+  '這台電腦沒有可用的系統金鑰庫，無法安全保存權杖。': 'The OS keyring is unavailable. Cannot securely store your token.',
+  '無法確認這個權杖。': 'Could not verify the token.',
+  '請先完成連線設定。': 'Complete connection setup first.',
+  '找不到這個 Orca 專案。': 'Orca project not found.',
+  '找不到這個 Fixly 專案。': 'Fixly project not found.',
+  '卡片編號不正確。': 'Invalid card ID.',
+  '請先完成 Fixly 連線設定。': 'Set up your Fixly connection first.',
+  '請先在「專案」分頁為這個 Fixly 專案選擇 Orca 專案。': 'Choose an Orca project under Projects first.',
+  '這張卡片已經交給 agent 了。': 'This card is already assigned to an agent.',
+  '這張卡片已被認領、已結案或不存在。': 'This card is already claimed, closed or no longer exists.',
+  '外掛尚未取得建立工作區或啟動 agent 的權限。': 'Allow this plugin to create workspaces and start agents.',
+  'Orca 無法建立工作區或啟動 agent。': 'Orca could not create a workspace or start an agent.',
+  '找不到 Orca CLI，無法使用遠端 Orca 的專案。': 'Orca CLI is required for remote Orca projects.',
+  '找不到這個資料夾專案的位置，請在「專案」分頁重新選擇 Orca 專案。': 'Folder project path not found. Select the Orca project again.',
+  '找不到這個資料夾專案的工作區。': 'Folder project workspace not found.',
+  '未知的錯誤': 'Unknown error',
+  '找不到這個資料夾專案的工作區，請先在 Orca 開啟它。': 'Open the folder project in Orca first.',
+  '沒有可排入的卡片。': 'No cards to queue.',
+  '找不到這台主機。': 'Host not found.',
+  '這台主機正在處理其他要求。': 'This host is busy.',
+  '找不到 Orca CLI。': 'Orca CLI not found.',
+  '這台主機上沒有可以執行設定的工作區。': 'No workspace is available for setup on this host.',
+  '已移除這台主機的使用者層級 Fixly MCP 與該處的權杖。': 'Removed the user-scope Fixly MCP entry and its token from this host.',
+  '已設定 Fixly MCP，連線正常。': 'Fixly MCP set up and connected.',
+  'Fixly MCP 連線正常。': 'Fixly MCP is connected.',
+  '未知原因': 'Unknown reason',
+  '這台主機的 Claude Code 還沒有設定 Fixly MCP。': 'Claude Code on this host has no Fixly MCP entry.',
+  '找不到這張卡片的工作區紀錄。': 'No workspace found for this card.',
+  '找不到 Orca CLI，無法開啟遠端工作區。': 'Orca CLI is required to open remote workspaces.',
+  '已請遠端 Orca 開啟這個工作區。': 'Asked remote Orca to open the workspace.',
+  '無法開啟遠端工作區，它可能已被移除或主機未連線。': 'The remote workspace may have been removed or its host is offline.',
+  '無法開啟工作區，它可能已被移除。': 'The workspace may have been removed.',
+  '連線失敗': 'Connection failed',
+  '尚未設定': 'Not configured',
+  'Fixly 連線失敗': 'Fixly connection failed',
+  'Fixly 未設定': 'Fixly is not configured',
+  'Fixly 網址格式不正確，例如 https://bug.example.com。': 'Enter a valid URL such as https://bug.example.com.',
+  'Fixly 網址不能包含帳號或密碼。': 'Remove the username and password from the Fixly URL.',
+  'Fixly 網址必須是 https（本機開發可用 http://localhost）。': 'Use HTTPS or http://localhost for local development.',
+  '請只輸入 Fixly 網站的位址，例如 https://bug.example.com。': 'Enter only the site origin, for example https://bug.example.com.',
+  'Fixly 的回應過大。': 'Fixly response too large.',
+  'Fixly 的回應不是有效的 JSON。': 'Invalid JSON from Fixly.',
+  'Fixly 沒有回應這個請求。': 'Fixly did not respond.',
+  '已取消。': 'Canceled.',
+  '連線 Fixly 逾時。': 'Fixly connection timed out.',
+  '無法連線到 Fixly，請確認網址與網路。': 'Cannot reach Fixly. Check the URL and your network.',
+  'Fixly 拒絕了這個 API 權杖（無效或已撤銷），請重新輸入。': 'Invalid or revoked API token. Enter it again.',
+  '無法讀取 Fixly 的回應。': 'Could not read the Fixly response.',
+  'Fixly 的工具回應格式不正確。': 'Invalid Fixly tool response.',
+  'Fixly 拒絕了這個操作。': 'Fixly rejected this action.',
+  'Fixly 的專案清單格式不正確。': 'Invalid project list from Fixly.',
+  'Fixly 的卡片清單格式不正確。': 'Invalid card list from Fixly.',
+  'Fixly 的事件回應格式不正確。': 'Invalid event response from Fixly.',
+  'Orca CLI 沒有回應。': 'Orca CLI did not respond.',
+  'Orca CLI 的回應無法解讀。': 'Invalid response from Orca CLI.',
+  'Orca CLI 執行失敗。': 'Orca CLI failed.',
+  '遠端 Orca 沒有回報建立的工作區。': 'Remote Orca did not return the new workspace.',
+  '遠端 Orca 沒有回報開啟的終端機。': 'Remote Orca did not return the new terminal.',
+  'Fixly 設定': 'Fixly settings',
+  'Orca 沒有回報開啟的終端機。': 'Orca did not return the new terminal.',
+  '終端機沒有準備好接收設定，沒有送出權杖。': 'Terminal not ready. The token was not sent.',
+  '設定逾時。': 'Setup timed out.',
+  '設定失敗，請確認主機使用 Bash 且已安裝 Claude Code。': 'Setup failed. Check that this host uses Bash and has Claude Code installed.',
+  '移除失敗。請確認已安裝 Claude Code，且使用者層級有 fixly 設定。': 'Removal failed. Check that Claude Code is installed and a user-scope fixly entry exists.',
+  '設定格式不正確。': 'Invalid settings.',
+  '不支援這個 agent。': 'Unsupported agent.',
+  '完成方式不正確。': 'Invalid completion mode.',
+  '權限設定不正確。': 'Invalid permission settings.',
+  '自動開工設定不正確。': 'Invalid auto-start setting.',
+  '模型名稱只能使用英文字母、數字與 . _ : / - [ ]，最多 100 個字元。': 'Use up to 100 letters, digits or . _ : / - [ ] for the model name.',
+  '思考能力設定不正確。': 'Invalid reasoning effort.'
+}
+
+export function englishMessage(text: string): string {
+  if (Object.prototype.hasOwnProperty.call(messages, text)) return messages[text]
+  const mcp = /^無法(設定|移除|檢查) Fixly MCP：(.+)$/.exec(text)
+  if (mcp) {
+    const action = mcp[1] === '移除' ? 'remove' : mcp[1] === '設定' ? 'set up' : 'check'
+    const detail = Object.prototype.hasOwnProperty.call(messages, mcp[2]) ? messages[mcp[2]] : mcp[2]
+    return `Could not ${action} Fixly MCP. ${detail}`
+  }
+  return text
+    .replace(/^已排入 (\d+) 張卡片，最多同時 (\d+) 個 agent 處理。$/, 'Queued $1 cards. Up to $2 agents can run at once.')
+    .replace(/^Fixly MCP 已設定，但連不上 Fixly（(.*)）。請確認這台主機能連到 (.*)。$/, 'Fixly MCP is configured but cannot connect ($1). Check access to $2.')
+    .replace(/^這台主機的 Fixly MCP 指向另一個網址（(.*)），按「設定」會改為目前的 Fixly。$/, 'This entry points to $1. Set up Fixly MCP to replace it.')
+    .replace(/^Fixly 回應錯誤（HTTP (\d+)）。$/, 'Fixly returned HTTP $1.')
+    .replace(/^Fixly 回報錯誤：/, 'Fixly error: ')
+    .replace(/^遠端 Orca 無法建立工作區或啟動 agent：/, 'Remote Orca could not create a workspace or start an agent. ')
+    .replace(/^已建立工作區 (.+)，但無法啟動 agent（(.+)）$/, 'Created workspace $1 but could not start the agent ($2).')
+    .replace(/^這個資料夾已有 agent 在處理(.+)，完成後再交給下一張。$/, 'An agent is working on $1 in this folder. Wait for it to finish.')
+    .replace(/^Orca 無法在.+主機上建立工作區或啟動 agent，請確認主機已連線。$/, 'Could not create a workspace or start an agent. Check the host connection.')
+}
