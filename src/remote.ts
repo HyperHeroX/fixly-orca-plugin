@@ -360,3 +360,31 @@ export async function removeFixlyMcp(run: CliRun, environmentId: string | null, 
   const lines = await runHostScript(run, environmentId, workspaceId, script)
   if (!lines.includes('Removed')) throw new RemoteError('移除失敗。請確認已安裝 Claude Code，且使用者層級有 fixly 設定。')
 }
+
+/** An automatic cleanup must not remove a different server or a project override.
+ * Keep the check and removal together on the host. Never return CLI headers or
+ * send a token. Unknown output (including a missing CLI) requires manual review.
+ */
+export async function cleanupFixlyMcp(
+  run: CliRun,
+  environmentId: string | null,
+  workspaceId: string,
+  url: string
+): Promise<'removed' | 'absent' | 'other'> {
+  const script = [
+    '(',
+    'info=$(claude mcp get fixly 2>&1 | sed \'s/\\r$//;s/^[[:space:]]*//\' | grep -E \'^(Scope:|URL:|No MCP server named "fixly"\\.)\');',
+    'if printf "%s\\n" "$info" | grep -q \'^No MCP server named "fixly"\\.\'; then echo "FIXLY-""MCP Absent";',
+    'elif printf "%s\\n" "$info" | grep -Eq \'^Scope: User config( |$)\' && printf "%s\\n" "$info" | grep -q "^URL: ."; then',
+    'if printf "%s\\n" "$info" | grep -Fxq ' + shellQuote('URL: ' + url) + '; then',
+    'claude mcp remove --scope user fixly >/dev/null 2>&1 && echo "FIXLY-""MCP Removed";',
+    'else echo "FIXLY-""MCP Other"; fi; fi;',
+    ECHO_END,
+    ')'
+  ].join(' ')
+  const lines = await runHostScript(run, environmentId, workspaceId, script)
+  if (lines.includes('Removed')) return 'removed'
+  if (lines.includes('Absent')) return 'absent'
+  if (lines.includes('Other')) return 'other'
+  throw new RemoteError('無法確認這台主機的 Fixly MCP 已清除。')
+}

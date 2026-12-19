@@ -144,6 +144,7 @@ export interface Outcome {
   ok: boolean
   message: string | null
   state: PanelState
+  cleanup?: { removed: number; skipped: number; pending: string[] }
 }
 
 declare module 'orca' {

@@ -55,6 +55,7 @@ import type {
 import {
   activateRemoteWorkspace,
   checkFixlyMcp,
+  cleanupFixlyMcp,
   cliRunner,
   codexModels,
   createRemoteWorktree,
@@ -209,6 +210,7 @@ function cardName(card: { cardId: number | null; key?: string | null }): string 
 const runKey = (projectId: number, cardId: number) => `${projectId}:${cardId}`
 const queueKey = (origin: string) => `queue:${origin}`
 const tokenKey = (origin: string) => `token:${origin}`
+const mcpHostsKey = (origin: string) => `mcpHosts:${origin}`
 const cursorKey = (origin: string) => `cursor:${origin}`
 const mappingKey = (origin: string) => `mapping:${origin}`
 const runsKey = (origin: string) => `runs:${origin}`
@@ -244,6 +246,7 @@ class FixlyWorker {
   private remoteLoading: Promise<void> | null = null
   private environments = new Map<string, string>()
   private hostChecks = new Map<string, { status: HostView['status']; detail: string | null }>()
+  private clearingCredentials = false
   private queue: Queued[] = []
   private draining: Promise<void> | null = null
   private workspaceCache: { at: number; rows: WorkspaceRow[] } | null = null
@@ -288,8 +291,8 @@ class FixlyWorker {
       }),
       handle('fixly.setServer', async ({ url }) => this.setServer(url)),
       handle('fixly.setToken', async ({ token }) => this.setToken(token)),
-      handle('fixly.clearToken', async () => this.clearToken()),
-      handle('fixly.forgetServer', async () => this.forgetServer()),
+      handle('fixly.clearToken', async () => this.clearCredentials(false)),
+      handle('fixly.forgetServer', async () => this.clearCredentials(true)),
       handle('fixly.focus', async ({ workspaceId }) => this.focus(workspaceId)),
       handle('fixly.mapProject', async ({ projectId, orcaProjectKey }) => this.mapProject(projectId, orcaProjectKey)),
       handle('fixly.projectSettings', async ({ projectId, change }) => this.changeProjectSettings(projectId, change)),
@@ -675,6 +678,7 @@ class FixlyWorker {
 
   private async setServer(url: unknown): Promise<Outcome> {
     await this.settle()
+    if (this.clearingCredentials) return this.outcome(false, '正在清理 Fixly MCP。')
     if (typeof url !== 'string') return this.outcome(false, '網址格式不正確。')
     const checked = normalizeServer(url)
     if (!checked.ok) return this.outcome(false, checked.reason)
@@ -685,6 +689,7 @@ class FixlyWorker {
 
   private async setToken(token: unknown): Promise<Outcome> {
     await this.settle()
+    if (this.clearingCredentials) return this.outcome(false, '正在清理 Fixly MCP。')
     const origin = this.config.origin
     if (!origin) return this.outcome(false, this.config.serverProblem ?? '請先設定 Fixly 網址。')
     const value = typeof token === 'string' ? token.trim() : ''
@@ -698,31 +703,69 @@ class FixlyWorker {
     } catch (error) {
       return this.outcome(false, error instanceof FixlyError ? error.message : '無法確認這個權杖。')
     }
+    if (this.clearingCredentials || origin !== this.config.origin || this.abort.signal.aborted) return this.outcome(false, '請先完成連線設定。')
     await this.orca.secrets.set(tokenKey(origin), value)
     await this.reload()
     return this.outcome(true, null)
   }
 
-  private async clearToken(): Promise<Outcome> {
-    await this.settle()
-    const origin = this.config.origin
-    if (origin) await this.orca.secrets.delete(tokenKey(origin))
-    await this.reload()
-    return this.outcome(true, null)
+  private async knownMcpHosts(origin: string): Promise<string[]> {
+    const hosts = await this.orca.storage.get(mcpHostsKey(origin))
+    return Array.isArray(hosts) ? hosts.filter((id): id is string => typeof id === 'string') : []
   }
 
-  private async forgetServer(): Promise<Outcome> {
+  private async saveMcpHosts(origin: string, hosts: string[]): Promise<void> {
+    if (hosts.length) await this.orca.storage.set(mcpHostsKey(origin), [...new Set(hosts)])
+    else await this.orca.storage.delete(mcpHostsKey(origin))
+  }
+
+  private async clearCredentials(forget: boolean): Promise<Outcome> {
     await this.settle()
-    const origin = this.config.origin
-    if (origin) {
-      await this.orca.secrets.delete(tokenKey(origin))
-      for (const key of [cursorKey(origin), mappingKey(origin), settingsKey(origin), runsKey(origin), queueKey(origin)]) {
-        await this.orca.storage.delete(key)
-      }
+    const visible = this.hostsView()
+    if (this.clearingCredentials || visible.some(host => host.status === 'checking')) {
+      return this.outcome(false, '這台主機正在處理其他要求。')
     }
-    await this.orca.settings.set('serverUrl', '')
-    await this.reload()
-    return this.outcome(true, null)
+    const origin = this.config.origin
+    this.clearingCredentials = true
+    try {
+      const cleanup: NonNullable<Outcome['cleanup']> = { removed: 0, skipped: 0, pending: [] }
+      if (origin) {
+        // Remove the local secret even if a host is offline or has no working CLI.
+        await this.orca.secrets.delete(tokenKey(origin))
+        this.token = null
+        const cli = orcaCli()
+        // Freeze the visible list at confirmation. Previously recorded hosts that
+        // aren't listed are reported as pending, never contacted by stale ID.
+        const known = await this.knownMcpHosts(origin)
+        const ids = new Set([...visible.map(host => host.key), ...known])
+        await Promise.all([...ids].map(async host => {
+          try {
+            if (!cli || !visible.some(item => item.key === host)) throw new RemoteError('offline')
+            const workspace = await this.hostWorkspace(host, cli)
+            if (!workspace) throw new RemoteError('unavailable')
+            const env = host === 'local' ? null : host.slice(RUNTIME.length)
+            const result = await cleanupFixlyMcp(cli, env, workspace, `${origin}/mcp`)
+            if (result === 'removed') cleanup.removed++
+            if (result === 'other') cleanup.skipped++
+            this.hostChecks.set(host, { status: result === 'other' ? 'other' : 'missing', detail: null })
+          } catch {
+            cleanup.pending.push(host)
+            this.hostChecks.set(host, { status: 'error', detail: '無法確認這台主機的 Fixly MCP 已清除。' })
+          }
+        }))
+        await this.saveMcpHosts(origin, forget ? [] : cleanup.pending)
+        if (forget) {
+          for (const key of [cursorKey(origin), mappingKey(origin), settingsKey(origin), runsKey(origin), queueKey(origin)]) {
+            await this.orca.storage.delete(key)
+          }
+        }
+      }
+      if (forget) await this.orca.settings.set('serverUrl', '')
+      await this.reload()
+      return { ...this.outcome(true, null), cleanup }
+    } finally {
+      this.clearingCredentials = false
+    }
   }
 
   private async mapProject(projectId: unknown, orcaProjectKey: unknown): Promise<Outcome> {
@@ -1124,6 +1167,7 @@ class FixlyWorker {
 
   private async mcp(host: unknown, action: 'check' | 'setup' | 'remove'): Promise<Outcome> {
     await this.settle()
+    if (this.clearingCredentials) return this.outcome(false, '正在清理 Fixly MCP。')
     const origin = this.config.origin
     if (typeof host !== 'string' || !this.hostsView().some((item) => item.key === host)) return this.outcome(false, '找不到這台主機。')
     if (this.hostChecks.get(host)?.status === 'checking') return this.outcome(false, '這台主機正在處理其他要求。')
@@ -1140,12 +1184,15 @@ class FixlyWorker {
       const environmentId = host === 'local' ? null : host.slice(RUNTIME.length)
       if (action === 'remove') {
         await removeFixlyMcp(cli, environmentId, workspace)
+        if (origin) await this.saveMcpHosts(origin, (await this.knownMcpHosts(origin)).filter(id => id !== host))
         this.hostChecks.set(host, { status: 'missing', detail: null })
         this.publish()
         return this.outcome(true, '已移除這台主機的使用者層級 Fixly MCP 與該處的權杖。')
       }
       if (!origin || !this.token || origin !== this.config.origin) throw new RemoteError('請先完成 Fixly 連線設定。')
       const url = `${origin}/mcp`
+      // Track only IDs, including setups whose terminal times out after writing the entry.
+      if (setup) await this.saveMcpHosts(origin, [...await this.knownMcpHosts(origin), host])
       result = setup
         ? await setupFixlyMcp(cli, environmentId, workspace, url, this.token)
         : await checkFixlyMcp(cli, environmentId, workspace, url)

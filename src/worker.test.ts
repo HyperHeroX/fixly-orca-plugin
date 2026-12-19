@@ -811,6 +811,7 @@ test('sets up Fixly MCP on a host without the token reaching the screen or the s
   worker = await mountWorker(main, { host: mock })
   const done = await worker.request('fixly.mcpSetup', { host: 'local' })
   assert.equal(done.ok, true)
+  assert.deepEqual(mock.data().storage[`mcpHosts:${ORIGIN}`], ['local'])
   assert.equal(done.state.hosts.find((item) => item.key === 'local')?.status, 'ok')
   const create = calls.find((call) => call[0] === 'terminal' && call[1] === 'create') as string[]
   assert.equal(create[create.indexOf('--worktree') + 1], 'identity:wt2:local:abc')
@@ -822,6 +823,64 @@ test('sets up Fixly MCP on a host without the token reaching the screen or the s
   assert.equal(send[send.indexOf('--text') + 1], TOKEN)
   assert.ok(calls.some((call) => call[0] === 'terminal' && call[1] === 'close'))
   assert.deepEqual(worker.refusals, [])
+})
+
+test('clearing credentials cleans local and remote entries and reports unreachable hosts without retaining credentials', async () => {
+  fakeFixly()
+  const cli = fakeCli()
+  const created: string[][] = []
+  const closed: string[][] = []
+  main.useOrcaCli(async args => {
+    const [noun, verb] = args
+    if (noun === 'worktree' && verb === 'list') return { worktrees: [{ id: 'wt:shop', path: '/srv/repos/acme/shop-web' }] }
+    if (noun === 'terminal') {
+      if (verb === 'create') {
+        created.push(args)
+        return { terminal: { handle: args.includes('--environment') ? 'remote' : 'local' } }
+      }
+      if (verb === 'read') return { terminal: { tail: [args.includes('--environment') ? 'FIXLY-MCP Other' : 'FIXLY-MCP Removed', 'FIXLY-MCP-END'] } }
+      if (verb === 'close') { closed.push(args); return {} }
+      throw new Error('unexpected terminal command')
+    }
+    return cli.run(args)
+  })
+  const key = `mcpHosts:${ORIGIN}`
+  const mock = mockHost({
+    settings: { serverUrl: ORIGIN },
+    secrets: { [`token:${ORIGIN}`]: TOKEN },
+    storage: { [key]: ['local', 'runtime:offline'] },
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      'project.list': { projects: [], truncated: false },
+      'workspace.list': {
+        workspaces: [{ id: 'identity:wt2:local:abc', kind: 'worktree', name: 'main', projectId: 'repo-1', path: 'E:/repo', branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'statusBar.update': { ok: true }
+    }
+  })
+  worker = await mountWorker(main, { host: mock })
+  const cleared = await worker.request('fixly.clearToken')
+  assert.deepEqual(cleared.cleanup, { removed: 1, skipped: 1, pending: ['runtime:offline'] })
+  assert.deepEqual(mock.data().storage[key], ['runtime:offline'])
+  assert.deepEqual(mock.data().secrets, {})
+  assert.equal(cleared.state.server, ORIGIN)
+  assert.equal(cleared.state.hasToken, false)
+  assert.equal(cleared.state.hosts.find(h => h.key === 'local')?.status, 'missing')
+  assert.equal(cleared.state.hosts.find(h => h.key === `runtime:${ENV}`)?.status, 'other')
+  const forgotten = await worker.request('fixly.forgetServer')
+  assert.equal(forgotten.state.server, null)
+  assert.equal(forgotten.cleanup?.removed, 1)
+  assert.equal(mock.data().storage[key], undefined)
+  assert.equal(created.length, 4)
+  assert.equal(closed.length, 4)
+  assert.equal(created.filter(args => args.includes(ENV)).length, 2)
+  for (const args of created) {
+    const script = args[args.indexOf('--command') + 1]
+    assert.ok(script.includes('Scope: User config') && script.includes('URL: ' + ORIGIN + '/mcp'))
+    assert.ok(script.includes('claude mcp remove --scope user fixly'))
+    assert.ok(!script.includes(TOKEN))
+  }
 })
 
 test('host removal works without a server or token, checks the exit marker and never sends credentials', async () => {

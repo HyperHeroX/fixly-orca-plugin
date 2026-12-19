@@ -160,18 +160,28 @@ function saveToken(): void {
   })
 }
 
-function clearToken(): void {
-  void act('token', () => plugin.request('fixly.clearToken')).then((ok) => {
-    if (ok) set(notice, { ok: true, text: t('已移除這個網址的權杖。', 'Removed the plugin token for this URL.') })
-  })
-}
-
-function forgetServer(): void {
-  void act('server', () => plugin.request('fixly.forgetServer')).then((ok) => {
-    if (ok) {
-      set(serverDraft, null)
-      set(notice, { ok: true, text: t('已清除 Fixly 連線設定：網址、權杖、專案對應與紀錄。', 'Cleared the Fixly URL, token, project mappings and history.') })
+function clearCredentials(forget: boolean): void {
+  const hosts = read(state)?.hosts ?? []
+  void act('cleanup', async () => {
+    const result = await plugin.request(forget ? 'fixly.forgetServer' : 'fixly.clearToken', undefined, { timeoutMs: 120_000 })
+    if (!result.ok) return result
+    set(tokenDraft, '')
+    if (forget) set(serverDraft, null)
+    const summary = [forget ? t('已清除外掛連線設定。', 'Cleared the plugin connection settings.') : t('已移除外掛權杖。', 'Removed the plugin token.')]
+    const cleanup = result.cleanup
+    if (cleanup) {
+      summary.push(t(`已移除 ${cleanup.removed} 台主機的 Fixly MCP。`, `Removed Fixly MCP on ${cleanup.removed} host(s).`))
+      if (cleanup.skipped) summary.push(t(`保留 ${cleanup.skipped} 台指向其他網址的設定。`, `Kept ${cleanup.skipped} entries for other URLs.`))
+      if (cleanup.pending.length) {
+        const names = cleanup.pending.map(id => {
+          const host = hosts.find(item => item.key === id)
+          return host ? hostName(host) : id
+        }).join(', ')
+        summary.push(t(`無法確認已清理（${names}）。請在 Fixly 撤銷舊權杖，主機連線後再按「移除 Fixly MCP」。`,
+          `Cleanup unconfirmed (${names}). Revoke the old token in Fixly. Reconnect these hosts and choose Remove Fixly MCP.`))
+      }
     }
+    return { ...result, ok: !cleanup?.pending.length, message: summary.join(' ') }
   })
 }
 
@@ -418,11 +428,15 @@ function hostStatus(): Record<HostView['status'], { text: string; tone: 'neutral
   }
 }
 
+function hostName(host: HostView): string {
+  return host.key === 'local' ? t('本機', 'Local') : host.label.replace(/^遠端 Orca/, t('遠端 Orca', 'Remote Orca'))
+}
+
 function HostRow(host: HostView, working: boolean, hasToken: boolean) {
   const status = hostStatus()[host.status]
   const disabled = working || !hasToken
   const key = `remove:${host.key}`
-  const label = host.key === 'local' ? t('本機', 'Local') : host.label.replace(/^遠端 Orca/, t('遠端 Orca', 'Remote Orca'))
+  const label = hostName(host)
   return (
     <Box key={`host-${host.key}`} border radius="md" padding="sm">
       <Stack gap="xs">
@@ -766,17 +780,17 @@ function SettingsView(current: PanelState) {
 
       {pending === 'token' || pending === 'server' ? (
         <Callout tone="warning" title={pending === 'token' ? t('移除外掛權杖？', 'Remove the plugin token?') : t('清除網址、權杖、專案對應與紀錄？', 'Clear the URL, token, mappings and history?')}>
-          <Text size="sm">{t('各主機的 ~/.claude.json 仍會保留權杖。請先在下方逐台移除 Fixly MCP，並到 Fixly 撤銷不再使用的權杖。', 'Tokens remain in ~/.claude.json on each configured host. Remove Fixly MCP on each host below first, then revoke unused tokens in Fixly.')}</Text>
+          <Text size="sm">{t('會自動移除下列主機上指向目前網址的使用者層級 Fixly MCP 和權杖副本，包含手動加入的同網址設定。請另到 Fixly 撤銷舊權杖。', 'This also removes user-scope Fixly MCP entries and token copies for this URL on the hosts below, including manually configured matches. Revoke the old token in Fixly separately.')}</Text>
           <Row gap="xs" wrap>
             <Button variant="ghost" onPress={() => set(confirmAction, null)}>{t('取消', 'Cancel')}</Button>
             <Button disabled={working} tone="danger" onPress={() => {
               set(confirmAction, null)
-              if (pending === 'token') clearToken()
-              else forgetServer()
-            }}>{t('仍要清除', 'Clear anyway')}</Button>
+              clearCredentials(pending === 'server')
+            }}>{t('確認並自動清理', 'Confirm and clean up')}</Button>
           </Row>
         </Callout>
       ) : null}
+      {read(busy) === 'cleanup' ? <Spinner label={t('正在清理 Fixly MCP…', 'Cleaning up Fixly MCP…')} /> : null}
       <Heading level={3}>{t('agent 主機的 Fixly MCP', 'Fixly MCP on agent hosts')}</Heading>
       <Text muted size="sm">{t('agent 要用 Fixly 的 MCP 工具才能認領與回報卡片。按「設定」會用這個外掛的權杖，為該主機的 Claude Code 加入 Fixly MCP（存在該主機的 ~/.claude.json）；權杖不會出現在畫面或指令紀錄中。', 'Agents use MCP to claim cards and report results. Set up Fixly MCP copies this token into Claude Code’s ~/.claude.json on the selected host. The token stays out of the terminal display and shell history.')}</Text>
       {current.hosts.map((host) => HostRow(host, working, current.hasToken))}

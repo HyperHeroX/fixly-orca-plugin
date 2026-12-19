@@ -1,5 +1,7 @@
 // Only translate plugin diagnostics. Leave project names, card text and upstream details intact.
 const messages: Record<string, string> = {
+  '無法確認這台主機的 Fixly MCP 已清除。': 'Could not verify Fixly MCP cleanup on this host.',
+  '正在清理 Fixly MCP。': 'Fixly MCP cleanup is in progress.',
   '開發者': 'Developer',
   '客戶': 'Customer',
   '租戶管理者': 'Tenant administrator',

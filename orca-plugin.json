@@ -3,7 +3,7 @@
   "id": "fixly",
   "publisher": "hyperherox",
   "name": "Fixly",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "不熟悉 GitHub Issues 的客戶也能在 Fixly 直接描述問題、附上截圖。啟用自動處理後，Orca 會交給 Claude Code 或 Codex 修復，並在原卡片回報結果，讓客戶隨時追蹤進度。",
   "license": "Apache-2.0",
   "repository": "https://github.com/HyperHeroX/fixly-orca-plugin",

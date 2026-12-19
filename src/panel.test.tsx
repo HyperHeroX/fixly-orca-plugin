@@ -379,12 +379,15 @@ test('English sidebar confirms cleanup for the selected remote host, including a
   assert.deepEqual(view.errors, [])
 })
 
-test('removing plugin credentials warns about separate MCP entries before clearing', async () => {
+test('credential cleanup requires confirmation for both actions and reports unverified hosts', async () => {
   const current = sampleState()
   const cleared: string[] = []
   view = await mount(panel, { host: mockHost({ requests: {
     'fixly.state': () => current,
-    'fixly.clearToken': () => { cleared.push('token'); return { ok: true, state: current, message: null } },
+    'fixly.clearToken': () => {
+      cleared.push('token')
+      return { ok: true, state: current, message: null, cleanup: { removed: 1, skipped: 0, pending: ['runtime:env-1'] } }
+    },
     'fixly.forgetServer': () => { cleared.push('server'); return { ok: true, state: current, message: null } }
   } }) })
   await view.press({ role: 'button', label: '設定' })
@@ -392,8 +395,14 @@ test('removing plugin credentials warns about separate MCP entries before cleari
   await view.press({ role: 'button', text: '取消' })
   await view.press({ role: 'button', text: '清除這個網址的連線設定' })
   assert.deepEqual(cleared, [])
-  await view.press({ role: 'button', text: '仍要清除' })
+  await view.press({ role: 'button', text: '確認並自動清理' })
   assert.deepEqual(cleared, ['server'])
+  await view.press({ role: 'button', text: 'English' })
+  await view.press({ role: 'button', text: 'Remove token' })
+  await view.press({ role: 'button', text: 'Confirm and clean up' })
+  assert.deepEqual(cleared, ['server', 'token'])
+  assert.ok(view.find({ text: /Cleanup unconfirmed \(Remote Orca build-box\)/ }))
+  assert.deepEqual(view.errors, [])
 })
 
 test('a tab saved as 設定 by an older version shows 待處理', async () => {
