@@ -1,8 +1,12 @@
 # Fixly 的 Orca 外掛
 
-> **Fixly for Orca.** [Fixly](https://fixly.ing) is a Trello-style bug board with an MCP server for AI agents. This plugin lists your Fixly projects' waiting cards in Orca's right sidebar and hands each card to Claude Code or Codex in a workspace of its own. Install it from Orca's plugin page (search for "Fixly") or run `orca plugin install hyperherox.fixly`. You need a Fixly account and an AI agent token from your Fixly administrator. The interface is in Traditional Chinese. Licensed under Apache-2.0.
+客戶不必學會使用 GitHub Issues，就能在 [Fixly](https://fixly.ing) 直接描述遇到的問題、貼上截圖，並在同一張卡片追蹤修復進度。
 
-把 [Fixly](https://fixly.ing) 與 Orca 串成自動化：客戶在 Fixly 回報新卡片，外掛自動為卡片開新的工作區（Git 分支與 worktree），並在其中以 auto mode 啟動 Claude Code（或 Codex），由它透過 Fixly 的 MCP 工具認領、讀取、修正並留言回報，全程不需要人按按鈕或逐項確認。右側欄面板列出待處理（無人領取、未結案）的卡片與處理進度，也可以手動「交給 agent」或「全部交給 agent」。
+例如，客戶只要寫下「按下儲存後，剛填好的地址就消失了」，再附上畫面。團隊將 Fixly 專案連到 Orca 並啟用自動處理後，外掛會為新卡片建立獨立工作區，交給 Claude Code 或 Codex 檢查、修復，再把處理結果回報到原卡片。團隊可在 Orca 側邊欄查看進度、手動指派，或保留人工審查後再結案。
+
+**Fixly for Orca** lets customers report a problem in their own words and attach screenshots without learning GitHub Issues. With automatic processing enabled, Orca opens a separate workspace for each new report, hands it to Claude Code or Codex to investigate and fix, and posts the result on the original card. Customers can follow the conversation right where they reported the problem.
+
+Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. You need a Fixly account and an agent token from your Fixly administrator. The plugin panel uses Traditional Chinese. Licensed under Apache-2.0.
 
 需要 Orca 1.4.259 以上。Orca 的「任務供應商」頁目前不開放外掛加入（外掛規格的 `taskSources` 仍保留中，見 [stablyai/orca#26281](https://github.com/stablyai/orca/issues/26281)），所以以側邊欄面板呈現。
 
