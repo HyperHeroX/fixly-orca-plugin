@@ -1,5 +1,13 @@
 // Only translate plugin diagnostics. Leave project names, card text and upstream details intact.
 const messages: Record<string, string> = {
+  '請檢查主控 Bot 與協作成員，成員不得重複。': 'Select a lead and distinct team members.',
+  '無法取得本機 Bot 清單，請檢查 Orca CLI。': 'Could not load local bots. Check the Orca CLI.',
+  '選定的 Bot 已暫停或不存在，請重新選擇。': 'A selected bot is paused or missing. Choose another bot.',
+  'Bot 必須對應本機 Orca 專案。': 'Choose a local Orca project for bot assignments.',
+  '請先選擇 Bot，群組至少需要一位協作成員。': 'Choose a bot. Teams require at least one collaborator.',
+  '已達同時處理上限，請稍後再試。': 'All processing slots are busy. Try again later.',
+  '資料夾正在處理其他卡片。': 'Another card is being handled in this folder.',
+  '無法確認 Bot 派送結果。請檢查 Bot 對話與工作區，確認尚未接手再移除紀錄重試。': 'Delivery unconfirmed. Check the bot chat and workspace before removing the record and retrying.',
   '無法確認這台主機的 Fixly MCP 已清除。': 'Could not verify Fixly MCP cleanup on this host.',
   '正在清理 Fixly MCP。': 'Fixly MCP cleanup is in progress.',
   '開發者': 'Developer',

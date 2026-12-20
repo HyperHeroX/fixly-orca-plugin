@@ -119,7 +119,8 @@ function startCard(projectId: number, cardId: number, key: string | null): void 
     (ok) => {
       if (ok) {
         set(tab, 'runs')
-        set(notice, { ok: true, text: t(`已為卡片 ${cardNumber(key, cardId)} 建立工作區並啟動 agent。`, `Created a workspace for card ${cardNumber(key, cardId)} and started the agent.`) })
+        const bot = read(state)?.runs.find(run => run.cardId === cardId && run.projectId === projectId)?.botStatus
+        set(notice, { ok: true, text: bot ? t('已派送給 Bot，等待 Fixly 確認認領。', 'Sent to the bot. Waiting for a claim in Fixly.') : t(`已為卡片 ${cardNumber(key, cardId)} 建立工作區並啟動 agent。`, `Created a workspace for card ${cardNumber(key, cardId)} and started the agent.`) })
       }
     }
   )
@@ -251,6 +252,13 @@ function runLabels(): Record<RunState, { text: string; tone: 'neutral' | 'accent
   }
 }
 
+function botReady(project: QueueProject, current: PanelState): boolean {
+  const bot = project.settings.bot
+  return !bot || (Boolean(project.orcaProjectKey?.startsWith('local|')) && Boolean(bot.lead) &&
+    (bot.mode === 'single' || bot.members.length > 0) &&
+    [bot.lead, ...bot.members].every(id => current.bots.some(b => b.id === id && !b.paused)))
+}
+
 function CardRow(project: QueueProject, card: QueueCard, disabled: boolean) {
   const pending = read(busy) === `start:${project.projectId}:${card.id}`
   return (
@@ -272,7 +280,7 @@ function CardRow(project: QueueProject, card: QueueCard, disabled: boolean) {
             disabled={disabled || !project.orcaProjectKey || project.orcaProjectMissing}
             onPress={() => startCard(project.projectId, card.id, card.key)}
           >
-            {pending ? t('建立中…', 'Creating…') : t('交給 agent', 'Assign to agent')}
+            {pending ? t('建立中…', 'Creating…') : project.settings.bot ? t('交給 Bot', 'Assign to bot') : t('交給 agent', 'Assign to agent')}
           </Button>
           <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(card.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button>
         </Row>
@@ -332,6 +340,7 @@ function QueueTab(current: PanelState) {
               <Text size="sm">{t('主機可能未連線，或專案已在 Orca 移除、隱藏。到「專案」分頁重新選擇，或連上主機後重新整理。', 'The host may be offline or the project hidden or removed. Select it again in Projects or reconnect the host and refresh.')}</Text>
             </Callout>
           ) : null}
+          {!botReady(project, current) ? <Text size="sm">{t('請到「專案」確認本機專案、Bot 與協作成員。', 'Check the local project and bot selection in Projects.')}</Text> : null}
           {project.cards.length === 0 ? (
             <Text muted size="sm">{t('沒有等待處理的卡片。', 'No cards waiting.')}</Text>
           ) : (
@@ -341,15 +350,15 @@ function QueueTab(current: PanelState) {
                 size="sm"
                 variant="outline"
                 icon="play"
-                disabled={disabled || !project.orcaProjectKey || project.orcaProjectMissing}
+                disabled={disabled || !project.orcaProjectKey || project.orcaProjectMissing || !botReady(project, current)}
                 onPress={() => startAll(project.projectId)}
               >
-                {t(`全部交給 agent（${project.cards.filter((card) => !card.queued).length}）`, `Assign all (${project.cards.filter((card) => !card.queued).length})`)}
+                {t(`全部交給 ${project.settings.bot ? 'Bot' : 'agent'}（${project.cards.filter((card) => !card.queued).length}）`, `Assign all (${project.cards.filter((card) => !card.queued).length})`)}
               </Button>
             </Row>
             <Stack gap="sm">
               {project.cards.map((card) => (
-                CardRow(project, card, disabled)
+                CardRow(project, card, disabled || !botReady(project, current))
               ))}
             </Stack>
             </Stack>
@@ -363,8 +372,14 @@ function QueueTab(current: PanelState) {
 function RunRow(run: RunView) {
   // Running but not yet claimed in Fixly: the board still shows the card where it was.
   const unclaimed = !run.blocked && run.claimed === false && run.state !== 'done'
+  const botLabels = {
+    sent: run.state === 'waiting' ? t('尚未認領，請檢查 Bot', 'Unclaimed · check bot') : t('已派送，等待認領', 'Sent · awaiting claim'), pending: t('派送中', 'Sending'),
+    claimed: t('卡片已認領', 'Card claimed'), reported: t('已回報，待審查', 'Reported · awaiting review'),
+    stopped: t('處理已中止', 'Stopped'), unknown: t('派送待確認', 'Check delivery'), closed: t('已結案', 'Closed')
+  }
   const label = run.blocked
     ? { text: t('無法處理', 'Blocked'), tone: 'warning' as const }
+    : run.botStatus ? { text: botLabels[run.botStatus], tone: run.botStatus === 'stopped' || run.botStatus === 'unknown' ? 'warning' as const : runLabels()[run.state].tone }
     : unclaimed && run.state === 'working'
       ? { text: t('等待認領', 'Awaiting claim'), tone: 'neutral' as const }
       : runLabels()[run.state]
@@ -382,7 +397,10 @@ function RunRow(run: RunView) {
         {run.blocked ? (
           <Text muted size="xs">{t('agent 已在卡片說明原因並標記「無法處理」。發布者或管理員補充資訊或做出決定後，在 Fixly 按「恢復處理」，再開啟工作區請 agent 繼續。', 'The agent explained the blocker on the card. After the reporter or admin responds, resume the card in Fixly and ask the agent to continue in its workspace.')}</Text>
         ) : null}
-        {unclaimed && run.state !== 'starting' ? (
+        {run.botStatus && unclaimed ? (
+          <Text muted size="xs">{t('請查看 Bot 對話與 Fixly MCP 權限。移除紀錄不會取消派送，請確認沒有執行中的工作再重試。', 'Check the bot chat and Fixly MCP access. Removing history does not cancel the job. Confirm it is inactive before retrying.')}</Text>
+        ) : null}
+        {!run.botStatus && unclaimed && run.state !== 'starting' ? (
           <Text muted size="xs">{t('agent 還沒在 Fixly 認領這張卡片，看板上的卡片也還沒移到「處理中」。一直沒有變化時，請開啟工作區查看：agent 可能在等你允許使用 Fixly 的工具，或還沒設定 Fixly 的 MCP。', 'The agent has not claimed the card or moved it to In progress yet. Open the workspace to check whether it needs tool approval or Fixly MCP setup.')}</Text>
         ) : null}
         <Row gap="xs" wrap>
@@ -581,16 +599,67 @@ function orcaProjectOptions(current: PanelState, project: QueueProject) {
 }
 
 /** One line under a project's name: its role, waiting cards and where they are worked on. */
-function projectSummary(project: QueueProject): string {
+function projectSummary(project: QueueProject, current: PanelState): string {
   const agent = project.settings.agent === 'codex' ? 'Codex' : 'Claude Code'
   const parts = [
     project.role ? diagnostic(project.role) : null,
     project.orcaProjectKey ? t(`${project.cards.length} 張待處理`, `${project.cards.length} waiting`) : t('不處理', 'Skip this project'),
     project.orcaProjectKey ? projectLabel(project.orcaProjectLabel ?? project.orcaProjectKey) : null,
-    project.orcaProjectKey ? agent : null,
+    project.settings.bot ? (current.bots.find(b => b.id === project.settings.bot?.lead)?.name ?? 'Bot') : project.orcaProjectKey ? agent : null,
     project.orcaProjectKey && project.settings.autoStart ? t('自動開工', 'Auto-start') : null
   ]
   return parts.filter((part): part is string => Boolean(part)).join(' · ')
+}
+
+function BotSettings(current: PanelState, project: QueueProject, working: boolean) {
+  const route = project.settings.bot
+  if (!route) return null
+  const team = route.mode === 'team'
+  const save = (lead: string, members: string[]) => changeProject(project.projectId, { bot: { ...route, lead, members } })
+  const options = current.bots.slice(0, 495).map(b => ({
+    value: b.id, label: b.name + ' · ' + b.id.slice(0, 8) + (b.paused ? t('（暫停）', ' (paused)') : ''), disabled: b.paused
+  }))
+  const label = (id: string) => options.find(item => item.value === id)?.label ?? id.slice(0, 8) + t('（找不到）', ' (missing)')
+  const remaining = options.filter(item => !route.members.includes(item.value) && item.value !== route.lead)
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center" wrap>
+        <Text weight="medium">{t('本機 Bot', 'Local bots')}</Text>
+        <Button size="sm" icon="refresh" disabled={working} onPress={() => void act('bots', () => plugin.request('fixly.bots'))}>
+          {t('更新清單', 'Refresh bots')}
+        </Button>
+      </Row>
+      <Select label={team ? t('主控 Bot', 'Lead bot') : t('指定 Bot', 'Assigned bot')}
+        value={route.lead || NOT_MAPPED} disabled={working}
+        options={[{ value: NOT_MAPPED, label: t('選擇 Bot', 'Choose a bot') },
+          ...(route.lead && !options.some(o => o.value === route.lead) ? [{ value: route.lead, label: label(route.lead), disabled: true }] : []),
+          ...options.filter(item => !route.members.includes(item.value))]}
+        onChange={id => save(id === NOT_MAPPED ? '' : id, route.members)} />
+      {team ? (
+        <Stack gap="xs">
+          <Text size="sm">{t('主控 Bot 負責認領、修正及回報，成員協助分析與驗證。', 'The lead claims, fixes and reports. Members analyze and verify.')}</Text>
+          {route.members.map(id => (
+            <Row key={id} justify="between" align="center" wrap>
+              <Text size="sm">{label(id)}</Text>
+              <IconButton label={t('移除 ', 'Remove ') + label(id)} icon="close" disabled={working}
+                onPress={() => save(route.lead, route.members.filter(member => member !== id))} />
+            </Row>
+          ))}
+          <Select label={t('加入協作成員', 'Add collaborator')} value={NOT_MAPPED}
+            disabled={working || !route.lead || route.members.length >= 8}
+            options={[{ value: NOT_MAPPED, label: t('選擇成員（1 至 8 位）', 'Choose a member (1–8)') }, ...remaining]}
+            onChange={id => { if (id !== NOT_MAPPED) save(route.lead, [...route.members, id]) }} />
+        </Stack>
+      ) : null}
+      {!botReady(project, current) ? (
+        <Callout tone="warning" title={t('尚未開放派送', 'Dispatch unavailable')}>
+          <Text size="sm">{t('請對應本機專案並選擇可用的 Bot。群組另需至少一位協作成員。', 'Map a local project and choose an available bot. Teams need at least one collaborator.')}</Text>
+        </Callout>
+      ) : null}
+      <Text size="sm" muted>{t('切換至 Bot 模式後，請在下方開啟自動派送。每組協作占一個卡片名額。', 'Enable auto-assignment below after switching to a bot. Each team uses one card slot.')}</Text>
+      <Text size="sm" muted>{t('沿用各 Bot 在 Orca 的模型與權限。請先為負責認領的 Bot 設定此站的 Fixly MCP。', 'Each bot uses its own Orca model and permissions. Set up this site’s Fixly MCP on the bot that claims cards.')}</Text>
+    </Stack>
+  )
 }
 
 function ProjectSettingsView(current: PanelState, project: QueueProject, working: boolean) {
@@ -611,15 +680,21 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
       ) : null}
       <Select
         label={t('處理卡片的 agent', 'Agent for these cards')}
-        value={settings.agent}
+        value={settings.bot?.mode ?? settings.agent}
         options={[
           { value: 'claude', label: 'Claude Code' },
-          { value: 'codex', label: 'Codex' }
+          { value: 'codex', label: 'Codex' },
+          { value: 'single', label: t('指定 Bot', 'Assigned bot') },
+          { value: 'team', label: t('主控 Bot 群組協作', 'Bot team with a lead') }
         ]}
         disabled={working}
-        onChange={(value) => changeProject(project.projectId, { agent: value === 'codex' ? 'codex' : 'claude' })}
+        onChange={(value) => {
+          if (value === 'team' || value === 'single') {
+            changeProject(project.projectId, { bot: { mode: value, lead: settings.bot?.lead ?? '', members: [] }, autoStart: false })
+          } else changeProject(project.projectId, { agent: value === 'codex' ? 'codex' : 'claude' })
+        }}
       />
-      {ModelSettings(current, project, working)}
+      {settings.bot ? BotSettings(current, project, working) : ModelSettings(current, project, working)}
       <Select
         label={t('agent 完成後', 'When the agent finishes')}
         value={settings.finish}
@@ -630,7 +705,7 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
         disabled={working}
         onChange={(value) => changeProject(project.projectId, { finish: value === 'resolve' ? 'resolve' : 'comment' })}
       />
-      <Select
+      {!settings.bot ? <Select
         label={t('agent 的權限', 'Agent permissions')}
         value={settings.permissions}
         options={[
@@ -642,16 +717,16 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
         onChange={(value) =>
           changeProject(project.projectId, { permissions: value === 'inherit' ? 'inherit' : value === 'manual' ? 'manual' : 'auto' })
         }
-      />
-      {settings.permissions === 'inherit' ? (
+      /> : null}
+      {!settings.bot && settings.permissions === 'inherit' ? (
         <Callout tone="warning" title={t('agent 可能不經確認就執行指令', 'The agent may run commands without approval')}>
           <Text size="sm">{t('如果 Orca 的 agent 參數含有略過權限的選項，卡片裡回報者寫的內容可能讓 agent 在你的電腦上直接執行指令。', 'If Orca allows permission bypass, instructions in a card could make the agent run commands on your computer.')}</Text>
         </Callout>
       ) : null}
       <Switch
-        label={t('新卡片自動交給 agent', 'Auto-start agents on new cards')}
+        label={settings.bot ? t('新卡片自動交給 Bot', 'Automatically assign new cards to bots') : t('新卡片自動交給 agent', 'Auto-start agents on new cards')}
         checked={settings.autoStart}
-        disabled={working}
+        disabled={working || (!settings.autoStart && !botReady(project, current))}
         onChange={(checked) => changeProject(project.projectId, { autoStart: checked })}
       />
     </Stack>
@@ -696,7 +771,7 @@ function ProjectsTab(current: PanelState) {
             <Collapsible
               key={`project-settings-${project.projectId}`}
               title={project.name}
-              description={projectSummary(project)}
+              description={projectSummary(project, current)}
               open={opened === project.projectId}
               onChange={(open) => set(openProject, open ? project.projectId : null)}
             >
@@ -755,6 +830,17 @@ function SettingsView(current: PanelState) {
         ) : null}
       </Field>
 
+      <Stack gap="xs">
+        <Text size="sm" weight="medium">{t('卡片事件輪詢', 'Card event polling')}</Text>
+        <Text size="sm">{current.server ? current.server + '/mcp' : '—'}</Text>
+        <Row gap="xs" wrap>
+          <Badge tone={current.connection.state === 'ok' && current.lastPollAt ? 'success' : 'warning'}>
+            {current.connection.state === 'ok' && current.lastPollAt ? t('輪詢中', 'Polling') : t('尚未連線', 'Not connected')}
+          </Badge>
+          {current.lastPollAt ? <Text size="xs">{t('上次成功', 'Last success')}</Text> : null}
+          {current.lastPollAt ? <RelativeTime at={current.lastPollAt} muted /> : null}
+        </Row>
+      </Stack>
       <Field label={t('API 權杖', 'API token')} description={t('在 Fixly 管理頁建立。只保存在這台電腦的系統金鑰庫，也只會送往上面的網址。', 'Create a token in Fixly Admin. The plugin saves it in this computer’s keyring and sends it only to the URL above. MCP setup also stores a copy on each selected host.')}>
         {current.hasToken ? (
           <Row gap="xs" align="center">

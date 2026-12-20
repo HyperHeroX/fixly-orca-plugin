@@ -17,6 +17,8 @@ export function sampleSettings(overrides: Partial<ProjectSettings> = {}): Projec
 
 export function sampleState(overrides: Partial<PanelState> = {}): PanelState {
   return {
+    bots: [],
+    lastPollAt: null,
     serverInput: ORIGIN,
     server: ORIGIN,
     serverProblem: null,

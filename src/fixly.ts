@@ -67,7 +67,7 @@ let lastRequestId = 0
 
 const META = {
   'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.5.0' },
+  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.13.0' },
   'io.modelcontextprotocol/clientCapabilities': {}
 }
 
@@ -336,6 +336,7 @@ const KINDS = new Set<string>([
 ])
 
 export interface Activity {
+  actor?: string
   kind: ActivityKind
   projectId: number
   cardId: number | null
@@ -361,7 +362,7 @@ export function parseEventPage(value: unknown): EventPage {
     const projectId = id(data.project_id)
     if (projectId === null) continue
     const cardId = typeof data.card_id === 'string' && /^\d{1,15}$/.test(data.card_id) ? Number(data.card_id) : null
-    events.push({ kind: data.kind as ActivityKind, projectId, cardId, cardKey: cardKey(data.card_key), cardTitle: plainText(data.card_title, 120) })
+    events.push({ ...(typeof data.actor === 'string' && data.actor ? { actor: data.actor } : {}), kind: data.kind as ActivityKind, projectId, cardId, cardKey: cardKey(data.card_key), cardTitle: plainText(data.card_title, 120) })
   }
   const next = typeof value.nextPollMs === 'number' && Number.isFinite(value.nextPollMs) ? value.nextPollMs : null
   return { cursor: value.cursor, events, hasMore: value.hasMore === true, nextPollMs: next }

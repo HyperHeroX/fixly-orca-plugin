@@ -1,5 +1,9 @@
 // The few Node APIs the worker uses (src/remote.ts). The plugin's typings
 // come from Orca and do not include @types/node; these cover only what is used.
+declare module 'node:crypto' {
+  export function randomUUID(): string
+}
+
 declare module 'node:child_process' {
   export function execFile(
     file: string,

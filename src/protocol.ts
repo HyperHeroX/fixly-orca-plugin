@@ -29,7 +29,11 @@ export type PermissionSetting = 'auto' | 'manual' | 'inherit'
 
 /** How one Fixly project's cards are worked on: kept per Fixly server and project id. */
 // A type, not an interface: the worker stores it as JSON.
+export type BotRoute = { mode: 'single' | 'team'; lead: string; members: string[] }
+export type BotOption = { id: string; name: string; paused: boolean }
+
 export type ProjectSettings = {
+  bot?: BotRoute
   agent: AgentName
   /** Model and reasoning effort per agent; empty keeps the agent's own setting. */
   choices: Record<AgentName, { model: string; effort: string }>
@@ -41,6 +45,7 @@ export type ProjectSettings = {
 
 /** A change to one project's settings: only the fields given change. */
 export interface ProjectSettingsChange {
+  bot?: BotRoute | null
   agent?: AgentName
   /** The model and/or effort of one agent; an empty string keeps that agent's own setting. */
   choice?: { agent: AgentName; model?: string; effort?: string }
@@ -67,6 +72,7 @@ export interface QueueProject {
 export type Isolation = 'worktree' | 'folder'
 
 export interface RunView {
+  botStatus?: 'pending' | 'sent' | 'claimed' | 'reported' | 'closed' | 'stopped' | 'unknown'
   projectId: number
   cardId: number
   /** The card's number as the board shows it; null when not known. */
@@ -121,6 +127,8 @@ export interface Focus {
 }
 
 export interface PanelState {
+  bots: BotOption[]
+  lastPollAt: number | null
   /** What Settings holds, as typed. */
   serverInput: string
   /** The origin the token is sent to, or null when the address is missing or refused. */
@@ -152,6 +160,7 @@ export interface Outcome {
 declare module 'orca' {
   interface PluginRequests {
     'fixly.state': { output: PanelState }
+    'fixly.bots': { output: Outcome }
     'fixly.refresh': { output: Outcome }
     /** Saves the Fixly address (normalized) to Settings. */
     'fixly.setServer': { input: { url: string }; output: Outcome }

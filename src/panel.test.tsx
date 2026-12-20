@@ -265,7 +265,11 @@ function settingsHost(start = sampleState()) {
           projects: current.projects.map((project) => {
             if (project.projectId !== projectId) return project
             const settings = { ...project.settings, choices: { ...project.settings.choices } }
-            if (change.agent) settings.agent = change.agent
+            if (change.bot) settings.bot = change.bot
+            if (change.agent) {
+              settings.agent = change.agent
+              delete settings.bot
+            }
             if (change.finish) settings.finish = change.finish
             if (change.permissions) settings.permissions = change.permissions
             if (change.autoStart !== undefined) settings.autoStart = change.autoStart
@@ -472,4 +476,26 @@ test('lists each Fixly project with its role, cards and own settings in the 專�
   ])
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('chooses a lead and distinct teammates, exposes bot permissions and returns to agent settings', async () => {
+  const { host, changes } = settingsHost(sampleState({ bots: [
+    { id: 'lead', name: 'Lead', paused: false }, { id: 'peer', name: 'Reviewer', paused: false }
+  ] }))
+  view = await mount(panel, { host })
+  await view.select({ label: 'Fixly' }, 'projects')
+  await view.select({ label: '處理卡片的 agent' }, 'team')
+  assert.equal(view.find({ label: 'agent 的權限' }), null)
+  assert.ok(view.find({ text: /沿用各 Bot/ }))
+  await view.select({ label: '主控 Bot' }, 'lead')
+  await view.select({ label: '加入協作成員' }, 'peer')
+  assert.deepEqual(changes[2].change.bot, { mode: 'team', lead: 'lead', members: ['peer'] })
+  assert.equal(changes[0].change.autoStart, false)
+  await view.press({ role: 'button', label: '移除 Reviewer · peer' })
+  assert.deepEqual(changes[3].change.bot?.members, [])
+  await view.select({ label: '處理卡片的 agent' }, 'single')
+  assert.ok(view.find({ label: '指定 Bot', type: 'Select' }))
+  await view.select({ label: '處理卡片的 agent' }, 'codex')
+  assert.ok(view.find({ label: 'agent 的權限' }))
+  assert.deepEqual(view.errors, [])
 })

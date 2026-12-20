@@ -30,6 +30,13 @@ const twoProjects = sampleState({
 
 export default defineCheck({
   unconfigured: {},
+  team: {
+    requests: { 'fixly.state': () => sampleState({
+      bots: [{ id: 'lead', name: 'Lead', paused: false }, { id: 'peer', name: 'Reviewer', paused: false }],
+      projects: [{ ...connected.projects[0], settings: sampleSettings({ bot: { mode: 'team', lead: 'lead', members: ['peer'] } }) }]
+    }) },
+    persisted: { plugin: { tab: 'projects' } }
+  },
   connected: {
     requests: { 'fixly.state': () => connected }
   },

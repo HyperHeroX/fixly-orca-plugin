@@ -4,7 +4,7 @@
 // project id; anything read back is checked again before use.
 import { validEffort, validModel, type AgentChoice, type PermissionMode } from './launch.ts'
 import type { Finish } from './prompt.ts'
-import type { AgentName, ProjectSettings, ProjectSettingsChange } from './protocol.ts'
+import type { AgentName, BotRoute, ProjectSettings, ProjectSettingsChange } from './protocol.ts'
 
 /** What a project starts with when nothing was chosen for it: the same as the plugin's defaults before 0.7.0. */
 export function defaultProjectSettings(): ProjectSettings {
@@ -20,12 +20,29 @@ export function defaultProjectSettings(): ProjectSettings {
 export function copySettings(settings: ProjectSettings): ProjectSettings {
   return {
     ...settings,
+    ...(settings.bot ? { bot: { ...settings.bot, members: [...settings.bot.members] } } : {}),
     choices: { claude: { ...settings.choices.claude }, codex: { ...settings.choices.codex } }
   }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+const BOT_ID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i
+
+export function botId(value: unknown): value is string {
+  return typeof value === 'string' && BOT_ID.test(value)
+}
+
+function botRoute(value: unknown): BotRoute | null {
+  if (!isRecord(value) || (value.mode !== 'single' && value.mode !== 'team')) return null
+  if (value.lead !== '' && !botId(value.lead)) return null
+  const members = value.members
+  if (!Array.isArray(members) || members.length > 8 || !members.every(botId) ||
+      new Set(members).size !== members.length || members.includes(value.lead) ||
+      (value.mode === 'single' && members.length)) return null
+  return { mode: value.mode, lead: value.lead, members: [...members] }
 }
 
 function agentName(value: unknown): AgentName | null {
@@ -52,6 +69,8 @@ export function readSettings(value: unknown): ProjectSettings {
   if (!isRecord(value)) return base
   const choices = isRecord(value.choices) ? value.choices : {}
   return {
+    // A damaged route must never fall back to launching a different agent.
+    ...(value.bot !== undefined ? { bot: botRoute(value.bot) ?? { mode: 'single' as const, lead: '', members: [] } } : {}),
     agent: agentName(value.agent) ?? base.agent,
     choices: { claude: readChoice(choices.claude), codex: readChoice(choices.codex) },
     finish: finishMode(value.finish) ?? base.finish,
@@ -74,9 +93,16 @@ export function readAllSettings(value: unknown): Record<string, ProjectSettings>
 export function applyChange(settings: ProjectSettings, change: unknown): { ok: true; settings: ProjectSettings } | { ok: false; reason: string } {
   if (!isRecord(change)) return { ok: false, reason: '設定格式不正確。' }
   const next = copySettings(settings)
+  if (change.bot === null) delete next.bot
+  else if (change.bot !== undefined) {
+    const route = botRoute(change.bot)
+    if (!route) return { ok: false, reason: '請檢查主控 Bot 與協作成員，成員不得重複。' }
+    next.bot = route
+  }
   if (change.agent !== undefined) {
     const agent = agentName(change.agent)
     if (!agent) return { ok: false, reason: '不支援這個 agent。' }
+    delete next.bot
     next.agent = agent
   }
   if (change.finish !== undefined) {

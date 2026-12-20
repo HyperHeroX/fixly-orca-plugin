@@ -2,11 +2,15 @@
 
 客戶不必學會使用 GitHub Issues，就能在 [Fixly](https://fixly.ing) 直接描述遇到的問題、貼上截圖，並在同一張卡片追蹤修復進度。
 
-例如，客戶只要寫下「按下儲存後，剛填好的地址就消失了」，再附上畫面。團隊將 Fixly 專案連到 Orca 並啟用自動處理後，外掛會為新卡片建立獨立工作區，交給 Claude Code 或 Codex 檢查、修復，再把處理結果回報到原卡片。團隊可在 Orca 側邊欄查看進度、手動指派，或保留人工審查後再結案。
+例如，客戶只要寫下「按下儲存後，剛填好的地址就消失了」，再附上畫面。團隊將 Fixly 專案連到 Orca 並啟用自動處理後，外掛會為新卡片建立獨立工作區，交給 Claude Code、Codex、指定 Bot 或主控 Bot 團隊檢查、修復，再把處理結果回報到原卡片。團隊可在 Orca 側邊欄查看進度、手動指派，或保留人工審查後再結案。
 
-**Fixly for Orca** lets customers report a problem in their own words and attach screenshots without learning GitHub Issues. With automatic processing enabled, Orca opens a separate workspace for each new report, hands it to Claude Code or Codex to investigate and fix, and posts the result on the original card. Customers can follow the conversation right where they reported the problem.
+**Fixly for Orca** lets customers report a problem in their own words and attach screenshots without learning GitHub Issues. With automatic processing enabled, Orca opens a separate workspace for each new report, hands it to Claude Code, Codex, a specific bot or a bot team to investigate and fix, and posts the result on the original card. Customers can follow the conversation right where they reported the problem.
 
 Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. You need a Fixly account and an agent token from your Fixly administrator. Choose **English** at the top of the sidebar. Choose **繁中** to switch back. Orca remembers the panel language. Licensed under Apache-2.0.
+
+**Bot routing (v0.13).** In Projects, map a local Orca project and choose Assigned bot or Bot team with a lead. Select the lead and 1–8 distinct collaborators for a team. Configure Fixly MCP on the responsible bot and enable automatic assignment when ready. Bots use their own permissions. The plugin lists local bots by ID, creates a temporary sender terminal in the target workspace and uses Orca CLI handoff to start a new chat on the selected bot. It closes only that sender. The lead asks members for read-only analysis and verification, checks their replies, makes the changes and reports on the card. This is coordinated through individual chats. No existing group room is required. Tested with Orca 1.4.313 CLI capabilities.
+
+**Event delivery.** Settings shows the MCP address and last successful poll. Without an API token no polling occurs. The first poll establishes a cursor. Existing cards stay available for manual assignment. A sent message is not proof of a claim. Check the bot chat and MCP access before retrying an unconfirmed handoff. Removing history never cancels a running bot.
 
 **Automatic cleanup.** Before uninstalling, open **Settings**, choose **Remove token** or **Forget this server**, then **Confirm and clean up**. The plugin clears its token and checks listed local and remote hosts. It runs `claude mcp remove --scope user fixly` only for a user-scope entry matching the current Fixly MCP URL, including a manually configured match. This removes the entry and its bearer token from the active `~/.claude.json`. Other URLs and project entries are left alone. Revoke unused tokens in Fixly Admin.
 
@@ -48,13 +52,24 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. You need
 - **標題**：專案名稱；下方一行列出你在專案中的角色（Fixly 有提供時）、待處理卡片數、對應的 Orca 專案、agent，以及是否自動開工。
 - **每個專案自己的設定**：
   - 處理它的 Orca 專案（「不處理」或這台電腦、SSH 主機上的 Orca 專案，標示主機與路徑）。
-  - 處理卡片的 agent（Claude Code 或 Codex），以及它的模型與思考能力。
+  - 處理卡片的 agent 可選 Claude Code、Codex、指定 Bot 或主控 Bot 群組協作。模型、思考能力與啟動權限選單只適用於 Claude Code 與 Codex。
   - agent 完成後：留言摘要（預設），或直接結案。
   - agent 的權限：自動（auto mode，建議）、每個動作都確認、沿用 Orca 的 agent 參數（會顯示警告）。
   - 新卡片自動交給 agent。
 - **共用設定**（在分頁最上方，所有專案共用）：列出遠端 Orca（SSH 主機）上的專案，以及最多同時處理的 agent 數（所有專案合計）。
 
 各專案的設定依 Fixly 網址與專案 ID 保存在外掛的儲存區（`projectSettings:<網址>`）。升級到 0.7.0 後第一次讀到專案清單時，每個既有專案都從原本的共用設定開始，所以行為不變；之後才加入的專案從預設值開始（Claude Code、agent 自己的模型與思考能力、留言摘要、auto mode、自動開工）。
+
+### 指定 Bot 與主控 Bot 群組協作
+
+1. 在「設定」確認網址及權杖。預設向 `https://fixly.ing/mcp` 發送 `events/poll`，事件名稱為 `fixly.card.activity`。請查看上次成功輪詢時間。第一次連線只記錄起點，舊卡片可以手動指派。
+2. 在「專案」選擇對應的本機 Orca 專案。Bot 模式需要有 `bot list`、`orchestration send --chat new` 的 Orca CLI，開發時使用 1.4.313。SSH 專案請沿用原有的 Claude Code 或 Codex。
+3. 選「指定 Bot」並指定一位，或選「主控 Bot 群組協作」，選一位主控與 1 至 8 位不同的成員。清單來自本機 Orca，以 ID 儲存，名稱變更不會改派。清單改變時按「更新清單」。
+4. 在 Orca 為認領卡片的 Bot 設定相同站台的 Fixly MCP，建議使用僅加入必要專案的開發者帳號。Bot 沿用自己的工具與權限。外掛不會把權杖、卡片標題、留言或附件寫入派送指令。
+5. 選擇留言待審或直接結案。切換至 Bot 模式會關閉自動派送，確認設定後再開啟「新卡片自動交給 Bot」。改派時排隊卡片回到待處理，執行中的工作不會被取消。
+6. 外掛核對待處理卡片與 Bot 狀態，為 Git 卡片建立獨立工作區，資料夾專案則沿用原資料夾。外掛用 Orca CLI 建立臨時寄件終端機，以該終端機身分對指定 Bot 開新對話並交付工作，然後關閉寄件終端機。每張卡片占一個處理名額。
+7. 群組協作透過個別 Bot 對話進行。主控 Bot 認領後依專長分派唯讀分析與驗證，等回覆後自行核對、修正與回報。分工與唯讀規則由任務指示要求，實際可用工具與權限由 Orca 設定。請勿授予協作成員不必要的寫入權限。
+8. 「已派送」表示 Orca 回傳訊息編號。外掛依 Fixly 事件追蹤認領、受阻、解除認領與結案。留言待審模式透過認領者的留言事件及卡片內本次回報標記辨識完成。超過十分鐘仍未認領、派送結果不明或漏寫標記時，請檢查 Bot 對話與卡片。移除紀錄只停止追蹤，請確認沒有進行中的工作才重試。
 
 ### 自動化
 
