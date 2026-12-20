@@ -320,6 +320,26 @@ test('picks the model and reasoning effort of each project’s agent', async () 
   assert.deepEqual(view.errors, [])
 })
 
+test('switches a saved custom address to the official site only on request', async () => {
+  const changes: unknown[] = []
+  const host = mockHost({ requests: {
+    'fixly.state': () => sampleState(),
+    'fixly.setServer': input => {
+      changes.push(input)
+      return { ok: true, message: null, state: sampleState({
+        server: 'https://fixly.ing', serverInput: 'https://fixly.ing', hasToken: false
+      }) }
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.press({ role: 'button', label: '設定' })
+  assert.deepEqual(changes, [])
+  await view.press({ role: 'button', text: '切換至 fixly.ing' })
+  assert.deepEqual(changes, [{ url: 'https://fixly.ing' }])
+  assert.equal(view.find({ text: '切換至 fixly.ing' }), null)
+  assert.deepEqual(view.errors, [])
+})
+
 test('the gear button opens the connection settings in place of the tabs, and closes them', async () => {
   view = await mount(panel, { host: mockHost({ requests: { 'fixly.state': () => sampleState() } }) })
   assert.ok(view.find({ label: 'Fixly', type: 'Tabs' }))

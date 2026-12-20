@@ -32,6 +32,7 @@ import {
 } from 'orca'
 import { EFFORTS, validModel } from './launch.ts'
 import { englishMessage } from './english.ts'
+import { DEFAULT_SERVER } from './protocol.ts'
 import type {
   AgentName,
   Focus,
@@ -144,12 +145,18 @@ function openInFixly(url: string): void {
 function saveServer(): void {
   const current = read(state)
   const value = read(serverDraft) ?? current?.serverInput ?? ''
+  changeServer(value)
+}
+
+function changeServer(value: string): void {
+  set(tokenDraft, '')
   void act('server', () => plugin.request('fixly.setServer', { url: value })).then((ok) => {
     if (ok) set(serverDraft, null)
   })
 }
 
 function saveToken(): void {
+  if (read(serverDraft) !== null && read(serverDraft) !== read(state)?.serverInput) return
   const value = read(tokenDraft).trim()
   if (!value) return
   void act('token', () => plugin.request('fixly.setToken', { token: value })).then((ok) => {
@@ -715,6 +722,8 @@ function ProjectsTab(current: PanelState) {
 function SettingsView(current: PanelState) {
   const working = Boolean(read(busy))
   const pending = read(confirmAction)
+  const serverValue = read(serverDraft) ?? current.serverInput
+  const canEnterToken = !working && current.server && serverValue === current.serverInput
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
@@ -730,8 +739,8 @@ function SettingsView(current: PanelState) {
           <Input
             label={t('Fixly 網址', 'Fixly URL')}
             labelHidden
-            value={read(serverDraft) ?? current.serverInput}
-            placeholder="https://fixly.ing"
+            value={serverValue}
+            placeholder={DEFAULT_SERVER}
             maxLength={200}
             disabled={working}
             onChange={(value) => set(serverDraft, value)}
@@ -739,6 +748,11 @@ function SettingsView(current: PanelState) {
           />
           <Button disabled={working} onPress={saveServer}>{t('儲存', 'Save')}</Button>
         </Row>
+        {current.server !== DEFAULT_SERVER ? (
+          <Button size="sm" variant="ghost" disabled={working} onPress={() => changeServer(DEFAULT_SERVER)}>
+            {t('切換至 fixly.ing', 'Switch to fixly.ing')}
+          </Button>
+        ) : null}
       </Field>
 
       <Field label={t('API 權杖', 'API token')} description={t('在 Fixly 管理頁建立。只保存在這台電腦的系統金鑰庫，也只會送往上面的網址。', 'Create a token in Fixly Admin. The plugin saves it in this computer’s keyring and sends it only to the URL above. MCP setup also stores a copy on each selected host.')}>
@@ -756,11 +770,11 @@ function SettingsView(current: PanelState) {
               value={read(tokenDraft)}
               placeholder="fixly_…"
               maxLength={80}
-              disabled={working || !current.server}
+              disabled={!canEnterToken}
               onChange={(value) => set(tokenDraft, value)}
               onSubmit={saveToken}
             />
-            <Button disabled={working || !current.server} onPress={saveToken}>{t('驗證並儲存', 'Verify and save')}</Button>
+            <Button disabled={!canEnterToken} onPress={saveToken}>{t('驗證並儲存', 'Verify and save')}</Button>
           </Row>
         )}
       </Field>

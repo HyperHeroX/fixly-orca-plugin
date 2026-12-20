@@ -49,7 +49,7 @@ function card(id: number, title: string) {
   return { id, number: id - 1, key: `#${id - 1}`, title, list_name: '開啟', created: '2026-12-11T05:30:56Z', comment_count: 0, attachment_count: 0 }
 }
 
-function fakeFixly(): FakeFixly {
+function fakeFixly(origin = ORIGIN): FakeFixly {
   const fake: FakeFixly = {
     projects: [
       { id: 1, name: 'Fixly Web', lists: [{ id: 1, name: '開啟' }] },
@@ -65,7 +65,7 @@ function fakeFixly(): FakeFixly {
     const headers = (init?.headers ?? {}) as Record<string, string>
     const body = JSON.parse(String(init?.body)) as { id: number; method: string; params: Record<string, any> }
     fake.seen.push({ url: String(input), auth: headers.authorization, method: body.method, name: body.params?.name })
-    if (String(input) !== `${ORIGIN}/mcp`) throw new TypeError('fetch failed')
+    if (String(input) !== `${origin}/mcp`) throw new TypeError('fetch failed')
     if (fake.refuse || headers.authorization !== `Bearer ${TOKEN}`) return new Response('{}', { status: 401 })
     if (body.method === 'events/poll') {
       const events = body.params.cursor === null ? [] : fake.events.splice(0)
@@ -110,6 +110,25 @@ const connected = () =>
     secrets: { [`token:${ORIGIN}`]: TOKEN },
     storage: { [`mapping:${ORIGIN}`]: { '1': { orcaProjectId: 'repo-1', hostId: 'local' } } }
   })
+
+test('defaults to fixly.ing when Orca omits the setting and never borrows another site’s token', async () => {
+  const fake = fakeFixly('https://fixly.ing')
+  const mock = mockHost({
+    settings: {},
+    secrets: { [`token:${ORIGIN}`]: TOKEN },
+    results: { 'secrets.protection': { status: 'os-keyring' }, 'project.list': { projects: [] } }
+  })
+  worker = await mountWorker(main, { host: mock })
+  const state = await worker.request('fixly.state')
+  assert.equal(state.serverInput, 'https://fixly.ing')
+  assert.equal(state.server, 'https://fixly.ing')
+  assert.equal(state.hasToken, false)
+  assert.equal(fake.seen.length, 0)
+  const accepted = await worker.request('fixly.setToken', { token: TOKEN })
+  assert.equal(accepted.ok, true)
+  assert.ok(fake.seen.length > 0)
+  assert.ok(fake.seen.every(request => request.url === 'https://fixly.ing/mcp'))
+})
 
 test('stays quiet until an address and a token are set', async () => {
   const fake = fakeFixly()

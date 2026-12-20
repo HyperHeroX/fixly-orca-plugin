@@ -15,6 +15,7 @@
 //   switch them off are removed from those launches (src/launch.ts), unless
 //   the person chose to keep Orca's own agent arguments.
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
+import { DEFAULT_SERVER } from './protocol.ts'
 import {
   FixlyError,
   cardKey,
@@ -339,8 +340,11 @@ class FixlyWorker {
   // ---- Configuration -------------------------------------------------------
 
   private async readConfig(): Promise<Config> {
-    const settings = await this.orca.settings.get().catch(() => ({}) as Record<string, unknown>)
-    const serverInput = typeof settings.serverUrl === 'string' ? settings.serverUrl : ''
+    // Some hosts omit manifest defaults. An explicit empty value means “forget
+    // this server”. Stay disconnected on settings errors, too.
+    const settings = await this.orca.settings.get().catch(() => ({ serverUrl: '' }) as Record<string, unknown>)
+    const serverInput = settings.serverUrl === undefined ? DEFAULT_SERVER :
+      typeof settings.serverUrl === 'string' ? settings.serverUrl : ''
     const server = serverInput.trim() ? normalizeServer(serverInput) : null
     const agent = settings.agent === 'codex' ? 'codex' : 'claude'
     const finish: Finish = settings.finish === 'resolve' ? 'resolve' : 'comment'

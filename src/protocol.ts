@@ -1,5 +1,7 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 
+export const DEFAULT_SERVER = 'https://fixly.ing'
+
 export type ConnectionState = 'unconfigured' | 'checking' | 'ok' | 'error'
 
 /** Orca's own status names, plus `starting` before the agent reports any. */

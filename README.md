@@ -29,6 +29,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. You need
    開發 Fixly 外掛時，可以用 `orca plugin dev load <外掛資料夾>` 以開發模式載入（代號是 `local.fixly`）。
 3. 打開 Orca 右側欄的 Fixly 面板，按標題列「重新整理」旁的齒輪按鈕（設定）。設定只放連線與 MCP：
    - 確認 Fixly 網址：預設是官方網站 `https://fixly.ing`，使用其他 Fixly 網站時改成它的網址並儲存。
+   - 更新外掛會保留你儲存的網址。要從舊站移到正式站，請按「切換至 fixly.ing」，再輸入正式站的 API 權杖。舊站權杖不會自動轉送。若已設定 agent 主機，請在「agent 主機的 Fixly MCP」重新檢查並設定 `https://fixly.ing/mcp`。
    - 貼上權杖。外掛會先向 Fixly 驗證，通過才保存；連上後顯示 Fixly 身分。
    - 側邊欄上方的「English」與「繁中」可切換介面語言，外掛會記住選擇。
    - 切換伺服器或解除安裝前，選擇「移除權杖」或「清除這個網址的連線設定」，按「確認並自動清理」。外掛會清除自己的權杖，並自動移除所列主機中使用者層級、名稱為 `fixly` 且網址相符的 MCP 設定及權杖副本，包含手動加入的同網址設定。其他網址及專案層級設定會保留。清除連線設定也會刪除專案對應、各專案設定與紀錄。請另到 Fixly 管理頁撤銷舊權杖。
