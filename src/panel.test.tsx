@@ -390,7 +390,7 @@ test('the gear button opens the connection settings in place of the tabs, and cl
   // Only the connection and MCP: project and agent settings live in the 專案 tab.
   assert.equal(view.find({ label: '處理卡片的 agent' }), null)
   assert.equal(view.find({ label: '處理它的 Orca 專案' }), null)
-  assert.equal(view.find({ label: '最多同時處理的 agent 數' }), null)
+  assert.equal(view.find({ label: '最多同時處理的卡片數（Bot 與 agent）' }), null)
 
   await view.press({ role: 'button', label: '關閉設定' })
   assert.ok(view.find({ label: 'Fixly', type: 'Tabs' }))
@@ -501,7 +501,7 @@ test('lists each Fixly project with its role, cards and own settings in the 專�
   await view.select({ label: 'Fixly' }, 'projects')
   // Shared settings at the top.
   assert.equal(view.valueOf({ label: '列出遠端 Orca（SSH 主機）上的專案' }), true)
-  assert.equal(view.valueOf({ label: '最多同時處理的 agent 數' }), '2')
+  assert.equal(view.valueOf({ label: '最多同時處理的卡片數（Bot 與 agent）' }), '2')
   // One collapsible per project; the first is open.
   const first = view.find({ type: 'Collapsible', label: 'Fixly Web' }) ?? view.findAll({ type: 'Collapsible' })[0]
   assert.equal(first?.props.title, 'Fixly Web')

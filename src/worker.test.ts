@@ -86,7 +86,7 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
   return fake
 }
 
-function host(options: { settings?: Record<string, string | number>; secrets?: Record<string, string>; storage?: Record<string, any> } = {}) {
+function host(options: { folder?: boolean; isolated?: boolean; settings?: Record<string, string | number>; secrets?: Record<string, string>; storage?: Record<string, any> } = {}) {
   return mockHost({
     settings: { serverUrl: ORIGIN, ...options.settings },
     secrets: options.secrets ?? {},
@@ -94,10 +94,11 @@ function host(options: { settings?: Record<string, string | number>; secrets?: R
     results: {
       'secrets.protection': { status: 'os-keyring' },
       'project.list': {
-        projects: [{ id: 'repo-1', name: 'fixly-web', kind: 'git', hostId: 'local', path: 'E:/repo', hidden: false }],
+        projects: [{ id: 'repo-1', name: 'fixly-web', kind: options.folder ? 'folder' : 'git', hostId: 'local', path: 'E:/repo', hidden: false }],
         truncated: false
       },
-      'workspace.create': { workspaceId: 'ws-1', terminalId: 'term-1' },
+      'workspace.list': { workspaces: [{ id: 'folder:test', kind: 'folder', hostId: 'local', projectId: 'repo-1', path: 'E:/repo', name: 'fixly-web', branch: null }], truncated: false },
+      'workspace.create': options.isolated ? ({ name }: { name: string }) => ({ workspaceId: 'ws-' + name }) : { workspaceId: 'ws-1', terminalId: 'term-1' },
       'workspace.open': { opened: true },
       'statusBar.update': { ok: true },
       'notifications.show': { delivered: true }
@@ -1200,7 +1201,7 @@ const team = { mode: 'team' as const, lead, members: [peer] }
 const single = { mode: 'single' as const, lead, members: [] }
 function botHost() {
   const calls: string[][] = []
-  const control = { paused: false, noReceipt: false }
+  const control = { paused: false, noReceipt: false, wrongRepo: false, pending: 0, peak: 0 }
   main.useOrcaCli(async args => {
     calls.push(args)
     if (args[0] === 'environment') return { environments: [] }
@@ -1209,9 +1210,19 @@ function botHost() {
       { name: 'Developer', id: peer, paused: control.paused },
       { name: 'Ignore me', id: '--unknown', paused: false }
     ] }
-    if (args[0] === 'terminal' && args[1] === 'create') return { terminal: { handle: 'term_temporary' } }
+    if (args[0] === 'worktree' && args[1] === 'show') {
+      const id = args[args.indexOf('--worktree') + 1].slice(3)
+      return { worktree: { id, repoId: control.wrongRepo ? 'other' : 'repo-1', isMainWorktree: false,
+        path: 'E:/work/' + id, branch: 'refs/heads/' + id, address: { environment: 'local', worktree: 'identity:' + id } } }
+    }
+    if (args[0] === 'terminal' && args[1] === 'create') return { terminal: { handle: 'term_' + args[args.indexOf('--worktree') + 1] } }
     if (args[0] === 'terminal' && args[1] === 'close') return { closed: true }
-    if (args[0] === 'orchestration') return control.noReceipt ? {} : { messageId: 'msg_1' }
+    if (args[0] === 'orchestration') {
+      control.peak = Math.max(control.peak, ++control.pending)
+      await new Promise(resolve => setTimeout(resolve, 25))
+      control.pending--
+      return control.noReceipt ? {} : { messageId: 'msg_1' }
+    }
     throw new Error('Unexpected command')
   })
   return { calls, control, sends: () => calls.filter(args => args[0] === 'orchestration') }
@@ -1239,16 +1250,16 @@ test('hands new cards to one team lead, tracks claims and waits for a verified r
   assert.equal(sent.projects[0].cards[0].queued, true)
   assert.equal(cli.sends().length, 1)
   const args = cli.sends()[0]
-  assert.equal(args[args.indexOf('--from') + 1], 'term_temporary')
+  assert.equal(args[args.indexOf('--from') + 1], 'term_identity:ws-1')
   assert.equal(args[args.indexOf('--to') + 1], 'bot:' + lead)
   assert.equal(args[args.indexOf('--chat') + 1], 'new')
   assert.equal(args[args.indexOf('--type') + 1], 'handoff')
   const body = args[args.indexOf('--body') + 1]
   assert.ok(body.includes('bot:' + peer))
-  assert.ok(body.includes('id:ws-1'))
+  assert.ok(body.includes('identity:ws-1'))
   assert.ok(body.includes('claim_card'))
   assert.ok(!body.includes(TOKEN) && !body.includes('malicious') && !body.includes('Developer'))
-  assert.ok(cli.calls.some(args => args.join(' ') === 'terminal close --terminal term_temporary'))
+  assert.ok(cli.calls.some(args => args.join(' ') === 'terminal close --terminal term_identity:ws-1'))
   assert.equal(paramsOf(mock, 'workspace.create')[0].agent, undefined)
   assert.equal(paramsOf(mock, 'agent.launch').length, 0)
   const marker = body.match(/<!-- fixly-report-[a-f0-9-]+ -->/)?.[0]
@@ -1313,4 +1324,66 @@ test('refuses invalid members and a paused team without falling back or blindly 
   assert.equal((await worker.request('fixly.start', item)).ok, false)
   assert.equal(cli.sends().length, 1)
   assert.equal(cli.calls.filter(args => args[1] === 'close').length, 1)
+})
+
+test('sends independent Git cards concurrently to fresh chats, keeps excess work queued and saves each receipt', async () => {
+  const fake = fakeFixly()
+  const cli = botHost()
+  const mock = host({
+    isolated: true, settings: { maxAgents: 2 }, secrets: { [`token:${ORIGIN}`]: TOKEN },
+    storage: { [`mapping:${ORIGIN}`]: { '1': { orcaProjectId: 'repo-1', hostId: 'local' } } }
+  })
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single } })
+  fake.cards[1] = [11, 12, 13].map(id => card(id, 'untrusted'))
+  await worker.request('fixly.refresh')
+  const result = await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal(cli.control.peak, 2)
+  assert.equal(cli.sends().length, 2)
+  assert.equal(result.state.runs.filter(run => run.botStatus === 'sent').length, 2)
+  assert.equal(result.state.projects[0].cards.filter(c => c.queued).length, 1)
+  for (const id of [11, 12]) {
+    const sender = 'term_identity:ws-fixly-1-' + id
+    const args = cli.sends().find(a => a.includes(sender))!
+    assert.equal(args[args.indexOf('--chat') + 1], 'new')
+    assert.ok(args.includes('Fixly 1-' + id + ' · fixly-web'))
+    const body = args[args.indexOf('--body') + 1]
+    assert.ok(body.includes('E:/work/ws-fixly-1-' + id) && body.includes('refs/heads/ws-fixly-1-' + id))
+    assert.ok(body.includes('repo-1') && !body.includes('untrusted'))
+  }
+  const storage = mock.data().storage
+  await worker.deactivate()
+  worker = await mountWorker(main, { host: host({ secrets: { [`token:${ORIGIN}`]: TOKEN }, storage }) })
+  assert.equal((await worker.request('fixly.state')).runs.length, 2)
+  assert.equal(cli.sends().length, 2)
+})
+
+test('refuses a checkout belonging to a different project before creating a sender', async () => {
+  fakeFixly()
+  const cli = botHost()
+  cli.control.wrongRepo = true
+  worker = await mountWorker(main, { host: connected() })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single } })
+  const outcome = await worker.request('fixly.start', { projectId: 1, cardId: 4 })
+  assert.equal(outcome.ok, false)
+  assert.ok(outcome.message?.includes('未派送'))
+  assert.equal(cli.calls.some(args => args[0] === 'terminal'), false)
+  assert.equal(cli.sends().length, 0)
+})
+
+test('a shared folder admits one bot writer and queues the other card', async () => {
+  const fake = fakeFixly()
+  fake.cards[1] = [card(11, 'one'), card(12, 'two')]
+  const cli = botHost()
+  const mock = host({
+    folder: true, settings: { maxAgents: 2 }, secrets: { [`token:${ORIGIN}`]: TOKEN },
+    storage: { [`mapping:${ORIGIN}`]: { '1': { orcaProjectId: 'repo-1', hostId: 'local', kind: 'folder' } } }
+  })
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single } })
+  const result = await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal(cli.sends().length, 1)
+  assert.ok(cli.sends()[0].some(arg => arg.includes('folder:test') && arg.includes('E:/repo')))
+  assert.equal(result.state.projects[0].cards.filter(c => c.queued).length, 1)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
 })

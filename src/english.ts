@@ -3,6 +3,7 @@ const messages: Record<string, string> = {
   '請檢查主控 Bot 與協作成員，成員不得重複。': 'Select a lead and distinct team members.',
   '無法取得本機 Bot 清單，請檢查 Orca CLI。': 'Could not load local bots. Check the Orca CLI.',
   '選定的 Bot 已暫停或不存在，請重新選擇。': 'A selected bot is paused or missing. Choose another bot.',
+  '無法核對目標專案與工作區，未派送給 Bot。': 'Could not verify the target project and workspace. No bot was contacted.',
   'Bot 必須對應本機 Orca 專案。': 'Choose a local Orca project for bot assignments.',
   '請先選擇 Bot，群組至少需要一位協作成員。': 'Choose a bot. Teams require at least one collaborator.',
   '已達同時處理上限，請稍後再試。': 'All processing slots are busy. Try again later.',

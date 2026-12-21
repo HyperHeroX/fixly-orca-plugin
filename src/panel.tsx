@@ -694,7 +694,7 @@ function BotSettings(current: PanelState, project: QueueProject, working: boolea
           <Text size="sm">{t('請對應本機專案並選擇可用的 Bot。群組另需至少一位協作成員。', 'Map a local project and choose an available bot. Teams need at least one collaborator.')}</Text>
         </Callout>
       ) : null}
-      <Text size="sm" muted>{t('切換至 Bot 模式後，請在下方開啟自動派送。每組協作占一個卡片名額。', 'Enable auto-assignment below after switching to a bot. Each team uses one card slot.')}</Text>
+      <Text size="sm" muted>{t('每張卡片會開啟新的 Bot 對話。Git 專案每張卡片有獨立工作區，可同時派送。共用資料夾一次處理一張。', 'Each card opens a new bot chat. Git cards can run in parallel in separate worktrees. Shared folders handle one card at a time.')}</Text>
       <Text size="sm" muted>{t('沿用各 Bot 在 Orca 的模型與權限。請先為負責認領的 Bot 設定此站的 Fixly MCP。', 'Each bot uses its own Orca model and permissions. Set up this site’s Fixly MCP on the bot that claims cards.')}</Text>
     </Stack>
   )
@@ -787,13 +787,13 @@ function ProjectsTab(current: PanelState) {
       />
       <Text muted size="sm">{t('在 Orca 加入到 SSH 主機的專案存在該主機的遠端 Orca，外掛透過 Orca CLI 列出，標示為「遠端 Orca」。', 'Projects on SSH hosts belong to the remote Orca installation. The plugin lists them via the Orca CLI and labels them Remote Orca.')}</Text>
       <Select
-        label={t('最多同時處理的 agent 數', 'Maximum concurrent agents')}
+        label={t('最多同時處理的卡片數（Bot 與 agent）', 'Concurrent cards (bots and agents)')}
         value={String(current.maxAgents)}
         options={[1, 2, 3, 4, 5, 6, 7, 8].map((count) => ({ value: String(count), label: String(count) }))}
         disabled={working}
         onChange={(value) => void settings.set('maxAgents', Number(value))}
       />
-      <Text muted size="sm">{t('所有專案合計的上限，超過的卡片排隊，前面的 agent 完成後自動接著開始。', 'Applies across all projects. Queued cards start as agents finish.')}</Text>
+      <Text muted size="sm">{t('所有專案合計，每組 Bot 協作占一個卡片名額。超過上限的卡片會排隊。', 'One slot per card across all projects, including a whole bot team. Extra cards wait in the queue.')}</Text>
 
       <Heading level={3}>{t('Fixly 專案', 'Fixly projects')}</Heading>
       {current.projects.length === 0 ? (

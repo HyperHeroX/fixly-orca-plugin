@@ -16,7 +16,7 @@
 //   the person chose to keep Orca's own agent arguments.
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
-import { botBrief, handOff, listBots } from './bots.ts'
+import { botBrief, gitBotTarget, handOff, listBots, type BotTarget } from './bots.ts'
 import { DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import {
   FixlyError,
@@ -74,6 +74,7 @@ import {
   setupFixlyMcp,
   removeFixlyMcp,
   startRemoteTerminal,
+  workspaceSelector,
   type CliRun,
   type McpCheck
 } from './remote.ts'
@@ -125,6 +126,7 @@ type OrcaProject = {
 }
 
 type WorkspaceRow = {
+  path: string
   id: string
   kind: 'worktree' | 'folder'
   name: string
@@ -269,6 +271,7 @@ class FixlyWorker {
   private bots: BotOption[] = []
   private lastPollAt: number | null = null
   private folderStarts = new Set<string>()
+  private botWorkspaces = new Set<string>()
   private authFailed = false
   private needsRefresh = true
   private lastRefresh = 0
@@ -280,6 +283,7 @@ class FixlyWorker {
   private stopped = false
   private abort = new AbortController()
   private starting = new Set<string>()
+  private runWrites = Promise.resolve()
   private launches = new Map<string, Launch>()
   private disposables: { dispose(): void }[] = []
 
@@ -425,6 +429,7 @@ class FixlyWorker {
   private reload(): Promise<void> {
     const run = (async () => {
       await this.cycling?.catch(() => undefined)
+      await this.draining?.catch(() => undefined)
       const previous = this.config.origin
       this.config = await this.readConfig()
       const origin = this.config.origin
@@ -967,7 +972,8 @@ class FixlyWorker {
     const current = () => !this.stopped && !this.clearingCredentials && connection.origin === this.config.origin &&
       connection.token === this.token && this.mapping[String(projectId)] === target &&
       JSON.stringify(this.settingsFor(projectId).bot) === JSON.stringify(route)
-    if (!current() || !this.localProjects.some(p => p.id === target.orcaProjectId && hostOf(p.hostId) === 'local' && p.kind === target.kind)) {
+    const project = this.localProjects.find(p => p.id === target.orcaProjectId && hostOf(p.hostId) === 'local' && p.kind === target.kind)
+    if (!current() || !project) {
       return fail('找不到這個 Orca 專案。')
     }
     const folder = target.kind === 'folder'
@@ -975,19 +981,31 @@ class FixlyWorker {
     const isolation = folder ? 'folder' : 'worktree'
     if (folder && this.folderStarts.has(target.orcaProjectId)) return fail('資料夾正在處理其他卡片。', true)
     if (folder) this.folderStarts.add(target.orcaProjectId)
+    let reserved: string | null = null
     try {
       let workspaceId: string
+      let destination: BotTarget | null
       if (folder) {
         const row = (await this.workspaceRows(true)).find(w => w.kind === 'folder' && hostOf(w.hostId) === 'local' && w.projectId === target.orcaProjectId)
         if (!row) return fail('找不到這個資料夾專案的工作區，請先在 Orca 開啟它。')
         if (Object.values(this.runs).some(r => r.workspaceId === row.id && r.state !== 'done')) return fail('資料夾正在處理其他卡片。', true)
         workspaceId = row.id
+        destination = row.path && row.path === project.path
+          ? { projectId: project.id, selector: workspaceSelector(row.id), path: row.path, branch: null }
+          : null
       } else {
         const created = await this.orca.host.call('workspace.create', {
           projectId: target.orcaProjectId, hostId: 'local', name: workspaceName(projectId, card.id), setup: 'skip'
         })
         workspaceId = created.workspaceId
+        destination = await gitBotTarget(cli, workspaceId, project.id, project.path).catch(() => null)
       }
+      if (!destination || !current() || this.botWorkspaces.has(workspaceId) ||
+          Object.values(this.runs).some(run => run.workspaceId === workspaceId && run.state !== 'done')) {
+        return fail('無法核對目標專案與工作區，未派送給 Bot。')
+      }
+      reserved = workspaceId
+      this.botWorkspaces.add(workspaceId)
       const marker = '<!-- fixly-report-' + randomUUID() + ' -->'
       const run: Run = {
         projectId, cardId: card.id, ...(card.key ? { key: card.key } : {}), title: card.title,
@@ -995,9 +1013,11 @@ class FixlyWorker {
         workspaceId, isolation, terminalId: null, startedAt: Date.now(), state: 'starting',
         botStatus: 'pending', ...(finish === 'comment' ? { marker } : {})
       }
-      const brief = botBrief(route, workspaceId, connection.origin, projectId, card.id, finish, isolation, marker)
+      const brief = botBrief(route, destination, connection.origin, projectId, card.id, finish, isolation, marker)
+      const label = project.name.replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 48)
+      const subject = `Fixly ${projectId}-${card.id} · ${label}`
       try {
-        await handOff(cli, workspaceId, lead.id, 'Fixly ' + projectId + '-' + card.id, brief, async () => {
+        await handOff(cli, destination.selector, lead.id, subject, brief, async () => {
           if (!current()) throw new Error('Settings changed')
           // Persist before sending. An interrupted handoff must not be retried blindly.
           this.runs[key] = run
@@ -1021,6 +1041,7 @@ class FixlyWorker {
       this.publish()
       return { ok: true, message: null, retry: false }
     } finally {
+      if (reserved) this.botWorkspaces.delete(reserved)
       if (folder) this.folderStarts.delete(target.orcaProjectId)
     }
   }
@@ -1239,6 +1260,7 @@ class FixlyWorker {
     const answer = await this.orca.host.call('workspace.list')
     const rows: WorkspaceRow[] = answer.workspaces.map((row) => ({
       id: row.id,
+      path: row.path,
       kind: row.kind,
       name: row.name,
       projectId: row.projectId ?? null,
@@ -1265,7 +1287,9 @@ class FixlyWorker {
   // ---- Queue ---------------------------------------------------------------
 
   private activeCount(): number {
-    return Object.values(this.runs).filter((run) => ACTIVE_STATES.has(run.state)).length + this.starting.size
+    const keys = new Set(this.starting)
+    for (const [key, run] of Object.entries(this.runs)) if (ACTIVE_STATES.has(run.state)) keys.add(key)
+    return keys.size
   }
 
   private enqueue(items: Queued[]): number {
@@ -1308,22 +1332,38 @@ class FixlyWorker {
   }
 
   private async drainNow(): Promise<void> {
-    {
-      const deferred: Queued[] = []
-      while (this.queue.length > 0 && this.activeCount() < this.config.maxAgents) {
-        const next = this.queue.shift() as Queued
+    const deferred = new Set<Queued>()
+    while (!this.stopped && !this.authFailed) {
+      const slots = this.config.maxAgents - this.activeCount()
+      if (slots <= 0) break
+      // Only independent Git bot handoffs can overlap. Keep a folder's single
+      // writer and the launch hooks for ordinary agents serialized.
+      const batch: Queued[] = []
+      for (const item of this.queue) {
+        if (deferred.has(item)) continue
+        const parallel = this.mapping[String(item.projectId)]?.kind === 'git' && this.settingsFor(item.projectId).bot
+        if (!parallel && batch.length) break
+        batch.push(item)
+        if (!parallel || batch.length >= slots) break
+      }
+      if (!batch.length) break
+      // Keep each card in the persisted queue until its own outcome is known.
+      // A persisted pending handoff prevents a second send after a restart.
+      await Promise.all(batch.map(async next => {
         const result = await this.startCardNow(next.projectId, next.cardId)
+        if (result.retry) {
+          deferred.add(next)
+          return
+        }
+        this.queue = this.queue.filter(item => item !== next)
         if (result.ok) {
           const run = this.runs[runKey(next.projectId, next.cardId)]
           void this.notify(run?.botStatus ? 'Fixly：已自動交給 Bot' : 'Fixly：已自動交給 agent', cardName(run ?? next))
-        } else if (result.retry) {
-          deferred.push(next)
         } else {
           if (this.settingsFor(next.projectId).bot) void this.notify('Fixly：未確認 Bot 派送', cardName(next) + ' · ' + result.message)
           this.orca.log(`queued card ${next.projectId}:${next.cardId} not started: ${result.message ?? 'unknown'}`)
         }
-      }
-      this.queue = [...deferred, ...this.queue]
+      }))
       await this.saveQueue()
     }
   }
@@ -1460,7 +1500,13 @@ class FixlyWorker {
   }
 
   private async saveRuns(): Promise<void> {
-    if (this.config.origin) await this.orca.storage.set(runsKey(this.config.origin), this.runs)
+    const origin = this.config.origin
+    if (!origin) return
+    // Commit pending and final receipts in order even when several bots start at once.
+    const runs = this.runs
+    const write = this.runWrites.then(() => this.orca.storage.set(runsKey(origin), runs))
+    this.runWrites = write.catch(() => undefined)
+    await write
   }
 
   // ---- Agent launches ------------------------------------------------------
