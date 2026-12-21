@@ -60,6 +60,7 @@ export class FixlyError extends Error {
 export interface Connection {
   origin: string
   token: string
+  purpose?: 'plugin' | 'agent'
   signal?: AbortSignal
 }
 
@@ -150,6 +151,7 @@ async function rpc(
   const id = ++lastRequestId
   const headers: Record<string, string> = {
     authorization: `Bearer ${connection.token}`,
+    'x-fixly-purpose': connection.purpose ?? 'plugin',
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
     'mcp-protocol-version': PROTOCOL_VERSION,

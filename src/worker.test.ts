@@ -9,6 +9,7 @@ beforeEach(() => main.useOrcaCli(null))
 
 const ORIGIN = 'https://fixly.test'
 const TOKEN = `fixly_${'ab'.repeat(32)}`
+const AGENT_TOKEN = `fixly_${'cd'.repeat(32)}`
 const realFetch = globalThis.fetch
 
 interface Request {
@@ -67,7 +68,8 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
     const body = JSON.parse(String(init?.body)) as { id: number; method: string; params: Record<string, any> }
     fake.seen.push({ url: String(input), auth: headers.authorization, method: body.method, name: body.params?.name })
     if (String(input) !== `${origin}/mcp`) throw new TypeError('fetch failed')
-    if (fake.refuse || headers.authorization !== `Bearer ${TOKEN}`) return new Response('{}', { status: 401 })
+    const expected = headers['x-fixly-purpose'] === 'agent' ? AGENT_TOKEN : TOKEN
+    if (fake.refuse || headers.authorization !== `Bearer ${expected}`) return new Response('{}', { status: 401 })
     if (body.method === 'events/poll') {
       const events = body.params.cursor === null ? [] : fake.events.splice(0)
       return sse(body.id, { cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
@@ -832,7 +834,10 @@ test('sets up Fixly MCP on a host without the token reaching the screen or the s
     }
   })
   worker = await mountWorker(main, { host: mock })
-  const done = await worker.request('fixly.mcpSetup', { host: 'local' })
+  const denied = await worker.request('fixly.mcpSetup', { host: 'local', origin: ORIGIN, agentToken: TOKEN })
+  assert.equal(denied.ok, false)
+  assert.ok(!calls.some(call => call[0] === 'terminal'))
+  const done = await worker.request('fixly.mcpSetup', { host: 'local', origin: ORIGIN, agentToken: AGENT_TOKEN })
   assert.equal(done.ok, true)
   assert.deepEqual(mock.data().storage[`mcpHosts:${ORIGIN}`], ['local'])
   assert.equal(done.state.hosts.find((item) => item.key === 'local')?.status, 'ok')
@@ -843,7 +848,10 @@ test('sets up Fixly MCP on a host without the token reaching the screen or the s
   assert.match(script, /claude mcp add --scope user --transport http fixly 'https:\/\/fixly\.test\/mcp'/)
   assert.ok(!script.includes(TOKEN))
   const send = calls.find((call) => call[0] === 'terminal' && call[1] === 'send') as string[]
-  assert.equal(send[send.indexOf('--text') + 1], TOKEN)
+  assert.equal(send[send.indexOf('--text') + 1], AGENT_TOKEN)
+  assert.ok(!script.includes(AGENT_TOKEN))
+  assert.ok(!JSON.stringify(done).includes(AGENT_TOKEN))
+  assert.deepEqual(mock.data().secrets, { [`token:${ORIGIN}`]: TOKEN })
   assert.ok(calls.some((call) => call[0] === 'terminal' && call[1] === 'close'))
   assert.deepEqual(worker.refusals, [])
 })

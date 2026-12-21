@@ -81,6 +81,7 @@ const customModel = atom<Record<string, boolean>>({})
 const NOT_MAPPED = '__none__'
 /** Never persisted: the token goes straight to the worker and Orca's encrypted secrets. */
 const tokenDraft = atom('')
+const agentDraft = atom<{ host: string; origin: string; value: string } | null>(null)
 /** Which projects the panel shows: the focused workspace's, all of them, or one Fixly project id. */
 const VIEW_AUTO = 'auto'
 const VIEW_ALL = 'all'
@@ -131,9 +132,18 @@ function startAll(projectId: number): void {
 }
 
 function hostMcp(host: string, setup: boolean): void {
-  void act(`mcp:${host}`, () =>
-    plugin.request(setup ? 'fixly.mcpSetup' : 'fixly.mcpCheck', { host }, { timeoutMs: 120_000 })
-  )
+  const origin = read(state)?.server
+  if (!origin) return
+  if (setup) {
+    const draft = read(agentDraft)
+    if (draft?.host !== host || draft.origin !== origin || !draft.value.trim()) return
+    set(agentDraft, null)
+    void act(`mcp:${host}`, () =>
+      plugin.request('fixly.mcpSetup', { host, origin, agentToken: draft.value.trim() }, { timeoutMs: 120_000 })
+    )
+  } else {
+    void act(`mcp:${host}`, () => plugin.request('fixly.mcpCheck', { host }, { timeoutMs: 120_000 }))
+  }
 }
 
 function openInFixly(url: string): void {
@@ -150,6 +160,7 @@ function saveServer(): void {
 }
 
 function changeServer(value: string): void {
+  set(agentDraft, null)
   set(tokenDraft, '')
   void act('server', () => plugin.request('fixly.setServer', { url: value })).then((ok) => {
     if (ok) set(serverDraft, null)
@@ -169,6 +180,7 @@ function saveToken(): void {
 }
 
 function clearCredentials(forget: boolean): void {
+  set(agentDraft, null)
   const hosts = read(state)?.hosts ?? []
   void act('cleanup', async () => {
     const result = await plugin.request(forget ? 'fixly.forgetServer' : 'fixly.clearToken', undefined, { timeoutMs: 120_000 })
@@ -461,6 +473,8 @@ function HostRow(host: HostView, working: boolean, hasToken: boolean) {
   const status = hostStatus()[host.status]
   const disabled = working || !hasToken
   const key = `remove:${host.key}`
+  const origin = read(state)?.server
+  const draft = read(agentDraft)
   const label = hostName(host)
   return (
     <Box key={`host-${host.key}`} border radius="md" padding="sm">
@@ -472,9 +486,19 @@ function HostRow(host: HostView, working: boolean, hasToken: boolean) {
         {host.detail ? <Text muted size="xs">{diagnostic(host.detail)}</Text> : null}
         <Row gap="xs" wrap>
           <Button size="sm" variant="ghost" disabled={disabled || host.status === 'checking'} onPress={() => hostMcp(host.key, false)}>{t('檢查', 'Check')}</Button>
-          <Button size="sm" disabled={disabled || host.status === 'checking'} onPress={() => hostMcp(host.key, true)}>{t('設定 Fixly MCP', 'Set up Fixly MCP')}</Button>
+          <Button size="sm" disabled={disabled || host.status === 'checking'} onPress={() => { if (origin) set(agentDraft, { host: host.key, origin, value: '' }) }}>{t('設定 Fixly MCP', 'Set up Fixly MCP')}</Button>
           <Button size="sm" variant="ghost" tone="danger" disabled={working || host.status === 'checking'} onPress={() => set(confirmAction, key)}>{t('移除 Fixly MCP', 'Remove Fixly MCP')}</Button>
         </Row>
+        {draft?.host === host.key && draft.origin === origin && hasToken ? (
+          <Stack gap="xs">
+            <Input label={t('AI 代理權杖', 'AI agent token')} type="password" value={draft.value}
+              maxLength={80} placeholder="fixly_…" onChange={value => set(agentDraft, { ...draft, value })} />
+            <Row gap="xs">
+              <Button size="sm" variant="ghost" onPress={() => set(agentDraft, null)}>{t('取消', 'Cancel')}</Button>
+              <Button size="sm" disabled={disabled || !draft.value.trim()} onPress={() => hostMcp(host.key, true)}>{t('驗證並設定', 'Verify and configure')}</Button>
+            </Row>
+          </Stack>
+        ) : null}
         {read(confirmAction) === key ? (
           <Callout tone="warning" title={t(`從「${label}」移除 Fixly MCP？`, `Remove Fixly MCP from ${label}?`)}>
             <Text size="sm">{t('這會刪除此主機 ~/.claude.json 中使用者層級的 fixly 設定及權杖，即使它指向其他網址。其他主機和外掛權杖不受影響。', 'This removes the user-scope fixly entry and its token from ~/.claude.json on this host, even if it points to another URL. Other hosts and the plugin token are unaffected.')}</Text>
@@ -786,7 +810,7 @@ function ProjectsTab(current: PanelState) {
           <Text size="sm">{t('開啟「新卡片自動交給 agent」的專案，新卡片不需要人確認就會開工；其他專案只發出通知，按下「交給 agent」才會開工作區。', 'When auto-start is on, work starts without confirmation. Otherwise you get a notification and can choose Assign to agent.')}</Text>
           <Text size="sm">{t('卡片的標題與內容不會放進 agent 的指令，agent 會自行讀取並把它當成資料。', 'The launch command excludes card titles and content. Agents read them as data.')}</Text>
           <Text size="sm">{t('為卡片啟動的 agent 預設保留權限確認：Orca 若設定略過權限（例如 --dangerously-skip-permissions），外掛會移除這個參數；遠端 Orca 的專案則由外掛自己組啟動指令。', 'By default, the plugin strips permission bypass flags such as --dangerously-skip-permissions. It builds its own launch commands for remote Orca projects.')}</Text>
-          <Text size="sm">{t('agent 需要在自己的 MCP 設定加入 Fixly，建議為 agent 另建一個權杖。', 'Add Fixly to the agent’s MCP settings, preferably with a dedicated token.')}</Text>
+          <Text size="sm">{t('請用獨立的 AI 代理權杖，將 Fixly 加入 agent 的 MCP 設定。', 'Add Fixly to the agent’s MCP settings with a separate AI agent token.')}</Text>
         </Stack>
       </Callout>
     </Stack>
@@ -803,7 +827,7 @@ function SettingsView(current: PanelState) {
     <Stack gap="md">
       <Row justify="between" align="center">
         <Heading level={2}>{t('設定', 'Settings')}</Heading>
-        <IconButton icon="close" label={t('關閉設定', 'Close settings')} onPress={() => { set(confirmAction, null); set(settingsOpen, false) }} />
+        <IconButton icon="close" label={t('關閉設定', 'Close settings')} onPress={() => { set(confirmAction, null); set(agentDraft, null); set(settingsOpen, false) }} />
       </Row>
       <Field
         label={t('Fixly 網址', 'Fixly URL')}
@@ -818,7 +842,7 @@ function SettingsView(current: PanelState) {
             placeholder={DEFAULT_SERVER}
             maxLength={200}
             disabled={working}
-            onChange={(value) => set(serverDraft, value)}
+            onChange={(value) => { set(agentDraft, null); set(serverDraft, value) }}
             onSubmit={saveServer}
           />
           <Button disabled={working} onPress={saveServer}>{t('儲存', 'Save')}</Button>
@@ -841,7 +865,7 @@ function SettingsView(current: PanelState) {
           {current.lastPollAt ? <RelativeTime at={current.lastPollAt} muted /> : null}
         </Row>
       </Stack>
-      <Field label={t('API 權杖', 'API token')} description={t('在 Fixly 管理頁建立。只保存在這台電腦的系統金鑰庫，也只會送往上面的網址。', 'Create a token in Fixly Admin. The plugin saves it in this computer’s keyring and sends it only to the URL above. MCP setup also stores a copy on each selected host.')}>
+      <Field label={t('外掛連線 API Key', 'Plugin API key')} description={t('請在 Fixly 的「我的 API Key」自行建立。用於讀取專案、卡片及輪詢事件，儲存在這台電腦的系統金鑰庫。', 'Create this under My API keys in Fixly. The plugin stores it in the system keyring to read projects and cards and poll for events.')}>
         {current.hasToken ? (
           <Row gap="xs" align="center">
             <Badge tone="success">{t('已設定', 'Configured')}</Badge>
@@ -850,7 +874,7 @@ function SettingsView(current: PanelState) {
         ) : (
           <Row gap="xs">
             <Input
-              label={t('API 權杖', 'API token')}
+              label={t('外掛連線 API Key', 'Plugin API key')}
               labelHidden
               type="password"
               value={read(tokenDraft)}
@@ -892,8 +916,8 @@ function SettingsView(current: PanelState) {
       ) : null}
       {read(busy) === 'cleanup' ? <Spinner label={t('正在清理 Fixly MCP…', 'Cleaning up Fixly MCP…')} /> : null}
       <Heading level={3}>{t('agent 主機的 Fixly MCP', 'Fixly MCP on agent hosts')}</Heading>
-      <Text muted size="sm">{t('agent 要用 Fixly 的 MCP 工具才能認領與回報卡片。按「設定」會用這個外掛的權杖，為該主機的 Claude Code 加入 Fixly MCP（存在該主機的 ~/.claude.json）；權杖不會出現在畫面或指令紀錄中。', 'Agents use MCP to claim cards and report results. Set up Fixly MCP copies this token into Claude Code’s ~/.claude.json on the selected host. The token stays out of the terminal display and shell history.')}</Text>
-      {current.hosts.map((host) => HostRow(host, working, current.hasToken))}
+      <Text muted size="sm">{t('AI 代理認領及回報卡片需要獨立的代理權杖。請向管理員取得，按「設定 Fixly MCP」後輸入。權杖會寫入所選主機的 ~/.claude.json。', 'To claim and report on cards, request a separate AI agent token from your administrator. Enter it under Set up Fixly MCP. It is saved in ~/.claude.json on the selected host.')}</Text>
+      {current.hosts.map((host) => HostRow(host, working || serverValue !== current.serverInput, current.hasToken))}
       <Text muted size="sm">{t('各 Fixly 專案的 Orca 專案、agent、模型與權限在「專案」分頁設定。', 'Choose the Orca project, agent, model and permissions for each Fixly project in Projects.')}</Text>
     </Stack>
   )
@@ -926,7 +950,7 @@ export default function Panel() {
             label={t('設定', 'Settings')}
             tooltip={opened ? t('關閉設定', 'Close settings') : t('設定：Fixly 網址、權杖與 MCP', 'Settings · Fixly URL, token and MCP')}
             variant={opened ? 'solid' : 'ghost'}
-            onPress={() => { set(confirmAction, null); set(settingsOpen, !opened) }}
+            onPress={() => { set(confirmAction, null); set(agentDraft, null); set(settingsOpen, !opened) }}
           />
         </Row>
       </Row>

@@ -147,10 +147,10 @@ test('takes the token in a password field and never keeps it in the panel', asyn
   })
   view = await mount(panel, { host })
   await view.press({ role: 'button', label: '設定' })
-  const field = view.find({ label: 'API 權杖', type: 'Input' })
+  const field = view.find({ label: '外掛連線 API Key', type: 'Input' })
   assert.equal(field?.props.type, 'password')
   const token = `fixly_${'cd'.repeat(32)}`
-  await view.type({ label: 'API 權杖', type: 'Input' }, token, { submit: true })
+  await view.type({ label: '外掛連線 API Key', type: 'Input' }, token, { submit: true })
   assert.deepEqual(tokens, [{ token }])
   assert.ok(view.find({ text: '已設定' }))
   assert.ok(!JSON.stringify(view.persisted).includes(token))
@@ -374,6 +374,30 @@ test('the gear button opens the connection settings in place of the tabs, and cl
   assert.equal(view.persisted.plugin.settingsOpen, false)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('MCP setup asks for a separate, transient agent token bound to the host and site', async () => {
+  const requests: unknown[] = []
+  const origin = 'https://fixly.test'
+  const current = sampleState({ hasToken: true, server: origin, serverInput: origin, hosts: [
+    { key: 'local', label: '本機', status: 'unknown', detail: null }
+  ] })
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => current,
+    'fixly.mcpSetup': input => {
+      requests.push(input)
+      return { ok: true, state: current, message: null }
+    }
+  } }) })
+  await view.press({ role: 'button', label: '設定' })
+  await view.press({ role: 'button', text: '設定 Fixly MCP' })
+  const agentToken = `fixly_${'ff'.repeat(32)}`
+  await view.type({ label: 'AI 代理權杖', type: 'Input' }, agentToken)
+  assert.deepEqual(requests, [])
+  await view.press({ role: 'button', text: '驗證並設定' })
+  assert.deepEqual(requests, [{ host: 'local', agentToken, origin }])
+  assert.ok(!JSON.stringify(view.persisted).includes(agentToken))
+  assert.deepEqual(view.errors, [])
 })
 
 test('English sidebar confirms cleanup for the selected remote host, including after forgetting credentials', async () => {

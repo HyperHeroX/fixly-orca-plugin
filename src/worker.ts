@@ -315,7 +315,7 @@ class FixlyWorker {
       handle('fixly.start', async ({ projectId, cardId }) => this.startCard(projectId, cardId)),
       handle('fixly.startAll', async ({ projectId }) => this.startAll(projectId)),
       handle('fixly.mcpCheck', async ({ host }) => this.mcp(host, 'check')),
-      handle('fixly.mcpSetup', async ({ host }) => this.mcp(host, 'setup')),
+      handle('fixly.mcpSetup', async ({ host, agentToken, origin }) => this.mcp(host, 'setup', agentToken, origin)),
       handle('fixly.mcpRemove', async ({ host }) => this.mcp(host, 'remove')),
       handle('fixly.openWorkspace', async ({ projectId, cardId }) => this.openWorkspace(projectId, cardId)),
       handle('fixly.forgetRun', async ({ projectId, cardId }) => this.forgetRun(projectId, cardId)),
@@ -1332,13 +1332,17 @@ class FixlyWorker {
     return project ? projectWorkspace(cli, environmentId, project.id, project.path) : null
   }
 
-  private async mcp(host: unknown, action: 'check' | 'setup' | 'remove'): Promise<Outcome> {
+  private async mcp(host: unknown, action: 'check' | 'setup' | 'remove', agentToken?: unknown, targetOrigin?: unknown): Promise<Outcome> {
     await this.settle()
     if (this.clearingCredentials) return this.outcome(false, '正在清理 Fixly MCP。')
     const origin = this.config.origin
     if (typeof host !== 'string' || !this.hostsView().some((item) => item.key === host)) return this.outcome(false, '找不到這台主機。')
     if (this.hostChecks.get(host)?.status === 'checking') return this.outcome(false, '這台主機正在處理其他要求。')
     const setup = action === 'setup'
+    const credential = typeof agentToken === 'string' ? agentToken.trim() : ''
+    if (setup && (!validToken(credential) || credential === this.token || origin !== targetOrigin)) {
+      return this.outcome(false, '請另行輸入這個站台的 AI 代理權杖。')
+    }
     if (action !== 'remove' && (!origin || !this.token)) return this.outcome(false, '請先完成 Fixly 連線設定。')
     const cli = orcaCli()
     if (!cli) return this.outcome(false, '找不到 Orca CLI。')
@@ -1346,6 +1350,11 @@ class FixlyWorker {
     this.publish()
     let result: McpCheck
     try {
+      if (setup && origin) {
+        // Verify the separate token before changing the selected host. Never persist it in plugin state.
+        await listProjects({ origin, token: credential, purpose: 'agent', signal: this.abort.signal })
+        if (this.clearingCredentials || origin !== this.config.origin) throw new RemoteError('請先完成 Fixly 連線設定。')
+      }
       const workspace = await this.hostWorkspace(host, cli)
       if (!workspace) throw new RemoteError('這台主機上沒有可以執行設定的工作區。')
       const environmentId = host === 'local' ? null : host.slice(RUNTIME.length)
@@ -1361,7 +1370,7 @@ class FixlyWorker {
       // Track only IDs, including setups whose terminal times out after writing the entry.
       if (setup) await this.saveMcpHosts(origin, [...await this.knownMcpHosts(origin), host])
       result = setup
-        ? await setupFixlyMcp(cli, environmentId, workspace, url, this.token)
+        ? await setupFixlyMcp(cli, environmentId, workspace, url, credential)
         : await checkFixlyMcp(cli, environmentId, workspace, url)
     } catch (error) {
       const message = error instanceof Error ? error.message : '未知的錯誤'
