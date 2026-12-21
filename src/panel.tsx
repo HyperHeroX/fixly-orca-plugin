@@ -32,7 +32,7 @@ import {
 } from 'orca'
 import { EFFORTS, validModel } from './launch.ts'
 import { englishMessage } from './english.ts'
-import { DEFAULT_SERVER } from './protocol.ts'
+import { DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import type {
   AgentName,
   Focus,
@@ -74,6 +74,20 @@ function projectLabel(label: string): string {
   return label.replace(/（遠端 Orca /, '（Remote Orca ').replace(/([（，])資料夾）$/, '$1Folder）')
 }
 const serverDraft = atom<string | null>(null)
+const pollDraft = atom<string | null>(null)
+
+function parseMinutes(input: string): number | null {
+  const minutes = Number(input.trim())
+  return /^\d+$/.test(input.trim()) && validPollMinutes(minutes) ? minutes : null
+}
+
+function saveInterval(input: string): void {
+  const minutes = parseMinutes(input)
+  if (!minutes || minutes === read(state)?.pollMinutes) return
+  void act('pollInterval', () => plugin.request('fixly.setPollMinutes', { minutes })).then(ok => {
+    if (ok) set(pollDraft, null)
+  })
+}
 /** A model name being typed, per project and agent, and whether "其他模型" is open while nothing is saved yet. */
 const modelDraft = atom<Record<string, string>>({})
 const customModel = atom<Record<string, boolean>>({})
@@ -821,13 +835,16 @@ function ProjectsTab(current: PanelState) {
 function SettingsView(current: PanelState) {
   const working = Boolean(read(busy))
   const pending = read(confirmAction)
+  const interval = read(pollDraft) ?? String(current.pollMinutes)
+  const minutes = parseMinutes(interval)
+  const intervalLabel = t('檢查間隔（分鐘）', 'Interval (minutes)')
   const serverValue = read(serverDraft) ?? current.serverInput
   const canEnterToken = !working && current.server && serverValue === current.serverInput
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
         <Heading level={2}>{t('設定', 'Settings')}</Heading>
-        <IconButton icon="close" label={t('關閉設定', 'Close settings')} onPress={() => { set(confirmAction, null); set(agentDraft, null); set(settingsOpen, false) }} />
+        <IconButton icon="close" label={t('關閉設定', 'Close settings')} onPress={() => { set(confirmAction, null); set(agentDraft, null); set(pollDraft, null); set(settingsOpen, false) }} />
       </Row>
       <Field
         label={t('Fixly 網址', 'Fixly URL')}
@@ -856,6 +873,16 @@ function SettingsView(current: PanelState) {
 
       <Stack gap="xs">
         <Text size="sm" weight="medium">{t('卡片事件輪詢', 'Card event polling')}</Text>
+        <Field label={intervalLabel}
+          description={t(`目前每 ${current.pollMinutes} 分鐘檢查一次。`, `Currently checking every ${current.pollMinutes === 1 ? 'minute' : current.pollMinutes + ' minutes'}.`)}
+          error={minutes === null ? t('請輸入 1 到 1440 的整數。', 'Enter a whole number from 1 to 1440.') : undefined}>
+          <Row gap="xs">
+            <Input label={intervalLabel} labelHidden value={interval} invalid={minutes === null}
+              disabled={working} onChange={value => set(pollDraft, value)} onSubmit={saveInterval} />
+            <Button disabled={working || minutes === null || minutes === current.pollMinutes}
+              onPress={() => saveInterval(interval)}>{t('套用間隔', 'Apply interval')}</Button>
+          </Row>
+        </Field>
         <Text size="sm">{current.server ? current.server + '/mcp' : '—'}</Text>
         <Row gap="xs" wrap>
           <Badge tone={current.connection.state === 'ok' && current.lastPollAt ? 'success' : 'warning'}>
@@ -950,7 +977,7 @@ export default function Panel() {
             label={t('設定', 'Settings')}
             tooltip={opened ? t('關閉設定', 'Close settings') : t('設定：Fixly 網址、權杖與 MCP', 'Settings · Fixly URL, token and MCP')}
             variant={opened ? 'solid' : 'ghost'}
-            onPress={() => { set(confirmAction, null); set(agentDraft, null); set(settingsOpen, !opened) }}
+            onPress={() => { set(confirmAction, null); set(agentDraft, null); set(pollDraft, null); set(settingsOpen, !opened) }}
           />
         </Row>
       </Row>

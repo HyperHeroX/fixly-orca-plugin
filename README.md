@@ -10,7 +10,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 **Bot routing (v0.13).** In Projects, map a local Orca project and choose Assigned bot or Bot team with a lead. Select the lead and 1–8 distinct collaborators for a team. Configure Fixly MCP on the responsible bot and enable automatic assignment when ready. Bots use their own permissions. The plugin lists local bots by ID, creates a temporary sender terminal in the target workspace and uses Orca CLI handoff to start a new chat on the selected bot. It closes only that sender. The lead asks members for read-only analysis and verification, checks their replies, makes the changes and reports on the card. This is coordinated through individual chats. No existing group room is required. Tested with Orca 1.4.313 CLI capabilities.
 
-**Event delivery.** Settings shows the MCP address and last successful poll. Without an API token no polling occurs. The first poll establishes a cursor. Existing cards stay available for manual assignment. A sent message is not proof of a claim. Check the bot chat and MCP access before retrying an unconfirmed handoff. Removing history never cancels a running bot.
+**Event delivery.** In **Settings → Card event polling**, enter a whole number from 1 to 1440 in **Interval (minutes)** and choose **Apply interval**. The default is one minute. The interval applies to all mapped projects and survives restarts. Use **Refresh** to check immediately. Settings also shows the MCP address and last successful poll. Without an API token no polling occurs. The first poll establishes a cursor. Existing cards stay available for manual assignment. A sent message is not proof of a claim. Check the bot chat and MCP access before retrying an unconfirmed handoff. Removing history never cancels a running bot.
 
 **Automatic cleanup.** Before uninstalling, open **Settings**, choose **Remove token** or **Forget this server**, then **Confirm and clean up**. The plugin clears its token and checks listed local and remote hosts. It runs `claude mcp remove --scope user fixly` only for a user-scope entry matching the current Fixly MCP URL, including a manually configured match. This removes the entry and its bearer token from the active `~/.claude.json`. Other URLs and project entries are left alone. Revoke unused tokens under **My API keys** in Fixly.
 
@@ -42,6 +42,8 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
    按右上角的「關閉設定」或再按一次齒輪，就回到分頁。
 4. 到「專案」分頁設定每個 Fixly 專案（見下方「專案分頁」）：至少為要處理的專案選擇 Orca 專案；選「不處理」的專案不會列出卡片。
+
+在 Fixly 側邊欄按齒輪，找到「卡片事件輪詢」，在「檢查間隔（分鐘）」輸入 1 到 1440 的整數，按「套用間隔」。例如填入 5，外掛就會每 5 分鐘檢查一次所有已對應的專案。預設每 1 分鐘，重新啟動後會保留設定。想立即檢查可按「重新整理」。伺服器要求延後或連線失敗時，實際間隔可能較長。
 
 網址、同時處理上限、遠端專案與檢查間隔也可以在 Orca 的「設定 → 外掛 → Fixly」修改。那裡標示「舊版共用設定」的 agent、模型、思考能力、完成方式、權限與自動開工是 0.7.0 以前的共用設定，現在只在升級時作為既有專案的初始值，之後請在「專案」分頁修改。
 
@@ -124,7 +126,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 ## 運作方式
 
-- 背景程式（`src/worker.ts`）在外掛啟用期間持續執行，以 MCP Events 擴充的 `events/poll` 輪詢 `fixly.card.activity`（預設每 30 秒），有變動時重新讀取 `list_projects` 與 `list_cards`（只取無人領取的卡片）。
+- 背景程式（`src/worker.ts`）在外掛啟用期間持續執行，以 MCP Events 擴充的 `events/poll` 輪詢 `fixly.card.activity`（預設每 1 分鐘），有變動時重新讀取 `list_projects` 與 `list_cards`（只取無人領取的卡片）。
 - 對應專案有新卡片時發出桌面通知；狀態列顯示等待處理的卡片數，按一下立即重新整理。
 - 每個 Fixly 專案有自己的 agent 設定（「專案」分頁）。交給 agent、決定新卡片是否自動開工、組遠端啟動指令與 `agent.launch.before` hook 改寫啟動參數時，都使用卡片所屬專案的 agent、模型、思考能力、權限與完成方式（寫進給 agent 的指令）；同時處理上限是所有專案共用。
 - 交給 agent（自動或手動）：外掛重新確認卡片仍無人領取，再以 Orca 的 `workspace.create` 在對應專案的主機上建立名為 `fixly-<專案>-<卡片>` 的工作區並啟動 agent；資料夾專案則以 `agent.launch` 在資料夾工作區啟動。agent 需要人回應或完成時會發出通知，「處理中」分頁可開啟該工作區。

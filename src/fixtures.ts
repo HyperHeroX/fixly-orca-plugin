@@ -19,6 +19,7 @@ export function sampleState(overrides: Partial<PanelState> = {}): PanelState {
   return {
     bots: [],
     lastPollAt: null,
+    pollMinutes: 1,
     serverInput: ORIGIN,
     server: ORIGIN,
     serverProblem: null,

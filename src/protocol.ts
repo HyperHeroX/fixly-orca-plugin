@@ -1,6 +1,12 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 
 export const DEFAULT_SERVER = 'https://fixly.ing'
+export const DEFAULT_POLL_MINUTES = 1
+export const MAX_POLL_MINUTES = 1440
+
+export function validPollMinutes(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_POLL_MINUTES
+}
 
 export type ConnectionState = 'unconfigured' | 'checking' | 'ok' | 'error'
 
@@ -129,6 +135,7 @@ export interface Focus {
 export interface PanelState {
   bots: BotOption[]
   lastPollAt: number | null
+  pollMinutes: number
   /** What Settings holds, as typed. */
   serverInput: string
   /** The origin the token is sent to, or null when the address is missing or refused. */
@@ -162,6 +169,7 @@ declare module 'orca' {
     'fixly.state': { output: PanelState }
     'fixly.bots': { output: Outcome }
     'fixly.refresh': { output: Outcome }
+    'fixly.setPollMinutes': { input: { minutes: number }; output: Outcome }
     /** Saves the Fixly address (normalized) to Settings. */
     'fixly.setServer': { input: { url: string }; output: Outcome }
     /** Checks the token against the configured Fixly and keeps it only if Fixly accepts it. */

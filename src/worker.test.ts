@@ -1,6 +1,7 @@
 // Runs src/worker.ts's activate(orca) over a mock Orca host, with a stand-in
 // Fixly server behind globalThis.fetch.
 import { afterEach, assert, beforeEach, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import type { Outcome } from './protocol.ts'
 import { RemoteError } from './remote.ts'
 import * as main from './worker.ts'
 
@@ -85,7 +86,7 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
   return fake
 }
 
-function host(options: { settings?: Record<string, string>; secrets?: Record<string, string>; storage?: Record<string, any> } = {}) {
+function host(options: { settings?: Record<string, string | number>; secrets?: Record<string, string>; storage?: Record<string, any> } = {}) {
   return mockHost({
     settings: { serverUrl: ORIGIN, ...options.settings },
     secrets: options.secrets ?? {},
@@ -134,6 +135,73 @@ test('defaults to fixly.ing when Orca omits the setting and never borrows anothe
   assert.ok(fake.seen.every(request => request.url === 'https://fixly.ing/mcp'))
   assert.ok(fake.seen.some(request => request.method === 'events/poll' && request.name === 'fixly.card.activity'))
   assert.ok(accepted.state.lastPollAt)
+})
+
+test('changes the polling timer without polling early, losing the cursor or stacking timers', async () => {
+  const fake = fakeFixly()
+  const mock = connected()
+  const originalSet = globalThis.setTimeout
+  const originalClear = globalThis.clearTimeout
+  const timers = new Map<ReturnType<typeof setTimeout>, { delay: number; run: () => void }>()
+  // Capture scheduled polls only. Network and test harness timeouts run normally.
+  globalThis.setTimeout = ((fn: () => void, delay: number, ...args: unknown[]) => {
+    const id = originalSet(fn, delay, ...args)
+    if (delay >= 60_000) timers.set(id, { delay, run: fn })
+    return id
+  }) as typeof setTimeout
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    timers.delete(id)
+    originalClear(id)
+  }) as typeof clearTimeout
+  try {
+    worker = await mountWorker(main, { host: mock })
+    const initial = await worker.request('fixly.state')
+    assert.equal(initial.pollMinutes, 1)
+    const delays = () => [...timers.values()].map(timer => timer.delay)
+    assert.deepEqual(delays(), [60_000])
+    const count = () => fake.seen.filter(item => item.method === 'events/poll').length
+    assert.equal(count(), 1)
+    for (const minutes of [0, -1, 1.5, 1441]) {
+      assert.equal((await worker.request('fixly.setPollMinutes', { minutes })).ok, false)
+    }
+    assert.deepEqual(delays(), [60_000])
+    for (const minutes of [1440, 7]) {
+      const changed: Outcome = await worker.request('fixly.setPollMinutes', { minutes })
+      assert.equal(changed.ok, true)
+      assert.equal(changed.state.pollMinutes, minutes)
+      assert.equal(changed.state.lastPollAt, initial.lastPollAt)
+      assert.equal(mock.data().settings.pollMinutes, minutes)
+      assert.deepEqual(delays(), [minutes * 60_000])
+    }
+    assert.equal(count(), 1)
+    const [id, timer] = [...timers.entries()][0]
+    clearTimeout(id)
+    timer.run()
+    await worker.request('fixly.state')
+    assert.equal(count(), 2)
+    assert.deepEqual(delays(), [420_000])
+    await worker.request('fixly.refresh')
+    assert.equal(count(), 3)
+    assert.deepEqual(delays(), [420_000])
+    await worker.deactivate()
+    assert.deepEqual(delays(), [])
+    worker = await mountWorker(main, { host: mock })
+    assert.equal((await worker.request('fixly.state')).pollMinutes, 7)
+    assert.deepEqual(delays(), [420_000])
+  } finally {
+    globalThis.setTimeout = originalSet
+    globalThis.clearTimeout = originalClear
+  }
+})
+
+test('converts a legacy interval once and respects a later one-minute choice', async () => {
+  const mock = host({ settings: { pollSeconds: 125, pollMinutes: 1 } })
+  worker = await mountWorker(main, { host: mock })
+  assert.equal((await worker.request('fixly.state')).pollMinutes, 3)
+  await worker.request('fixly.setPollMinutes', { minutes: 1 })
+  await worker.deactivate()
+  worker = await mountWorker(main, { host: mock })
+  assert.equal((await worker.request('fixly.state')).pollMinutes, 1)
 })
 
 test('stays quiet until an address and a token are set', async () => {

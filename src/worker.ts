@@ -17,7 +17,7 @@
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
 import { botBrief, handOff, listBots } from './bots.ts'
-import { DEFAULT_SERVER } from './protocol.ts'
+import { DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import {
   FixlyError,
   callTool,
@@ -194,7 +194,7 @@ interface Config {
   maxAgents: number
   /** List and use projects on paired remote Orca servers through the `orca` CLI. */
   remoteProjects: boolean
-  pollMs: number
+  pollMinutes: number
 }
 
 /** A card being handed to an agent, to recognise its launch in Orca's hooks. */
@@ -241,7 +241,7 @@ class FixlyWorker {
     legacy: defaultProjectSettings(),
     maxAgents: 2,
     remoteProjects: true,
-    pollMs: 30_000
+    pollMinutes: DEFAULT_POLL_MINUTES
   }
   private token: string | null = null
   private secretsAvailable = true
@@ -305,6 +305,12 @@ class FixlyWorker {
         await this.drainQueue()
         return this.outcome(this.connection.state !== 'error', this.connection.state === 'error' ? this.connection.message : null)
       }),
+      handle('fixly.setPollMinutes', async ({ minutes }) => {
+        if (!validPollMinutes(minutes)) return this.outcome(false, '請輸入 1 到 1440 的整數。')
+        await orca.settings.set('pollMinutes', minutes)
+        this.applyPollMinutes(minutes)
+        return this.outcome(true, null)
+      }),
       handle('fixly.setServer', async ({ url }) => this.setServer(url)),
       handle('fixly.setToken', async ({ token }) => this.setToken(token)),
       handle('fixly.clearToken', async () => this.clearCredentials(false)),
@@ -329,8 +335,14 @@ class FixlyWorker {
       orca.events.on('agent.status.changed', (payload) => this.agentChanged(payload)),
       orca.hooks.on('workspace.create.after', (event) => this.workspaceCreated(event)),
       orca.hooks.on('agent.launch.before', (event, next) => this.guardLaunch(event, next)),
-      orca.settings.onDidChange(() => {
-        void this.reload()
+      orca.settings.onDidChange(({ key }) => {
+        if (key === 'pollMinutes') {
+          void orca.settings.get(key).then(value => {
+            this.applyPollMinutes(validPollMinutes(value) ? value : DEFAULT_POLL_MINUTES)
+          }).catch(() => orca.log('Unable to read the polling interval'))
+        } else {
+          void this.reload()
+        }
       })
     )
     void this.reload()
@@ -354,6 +366,15 @@ class FixlyWorker {
 
   // ---- Configuration -------------------------------------------------------
 
+  // Do not reset the event cursor, retry a rejected key or trigger a new
+  // assignment when the only change is the polling interval.
+  private applyPollMinutes(minutes: number): void {
+    if (this.stopped || this.config.pollMinutes === minutes) return
+    this.config.pollMinutes = minutes
+    if (!this.cycling) this.schedule()
+    this.publish()
+  }
+
   private async readConfig(): Promise<Config> {
     // Some hosts omit manifest defaults. An explicit empty value means “forget
     // this server”. Stay disconnected on settings errors, too.
@@ -369,7 +390,18 @@ class FixlyWorker {
     const agents = typeof settings.maxAgents === 'number' && Number.isFinite(settings.maxAgents) ? settings.maxAgents : 2
     const maxAgents = Math.min(8, Math.max(1, Math.round(agents)))
     const remoteProjects = settings.remoteProjects !== false
-    const seconds = typeof settings.pollSeconds === 'number' && Number.isFinite(settings.pollSeconds) ? settings.pollSeconds : 30
+    let pollMinutes = validPollMinutes(settings.pollMinutes) ? settings.pollMinutes : DEFAULT_POLL_MINUTES
+    // Older installs stored 15–600 seconds. Some hosts supply the new
+    // manifest default even before the user has opened Settings.
+    const seconds = settings.pollSeconds
+    if (typeof seconds === 'number' && seconds >= 15 && seconds <= 600 &&
+        !await this.orca.storage.get('pollMinutesMigrated').catch(() => true)) {
+      if (pollMinutes === DEFAULT_POLL_MINUTES && seconds > 60) {
+        pollMinutes = Math.ceil(seconds / 60)
+        await this.orca.settings.set('pollMinutes', pollMinutes)
+      }
+      await this.orca.storage.set('pollMinutesMigrated', true)
+    }
     const choice = (name: string): AgentChoice => {
       const model = settings[`${name}Model`]
       const effort = settings[`${name}Effort`]
@@ -385,7 +417,7 @@ class FixlyWorker {
       legacy: { agent, choices: { claude: choice('claude'), codex: choice('codex') }, finish, permissions, autoStart },
       maxAgents,
       remoteProjects,
-      pollMs: Math.min(600, Math.max(15, Math.round(seconds))) * 1000
+      pollMinutes
     }
   }
 
@@ -400,6 +432,7 @@ class FixlyWorker {
         this.projects = []
         this.cards.clear()
         this.cursor = null
+        this.nextPollMs = null
         this.backoffMs = 0
       }
       this.authFailed = false
@@ -584,7 +617,7 @@ class FixlyWorker {
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
     if (this.stopped || !this.connectionInfo() || this.authFailed) return
-    const delay = this.backoffMs || Math.max(this.config.pollMs, this.nextPollMs ?? 0)
+    const delay = Math.max(this.config.pollMinutes * 60_000, this.backoffMs, this.nextPollMs ?? 0)
     this.timer = setTimeout(() => {
       this.timer = null
       void this.cycle()
@@ -1572,6 +1605,7 @@ class FixlyWorker {
     return {
       bots: [...this.bots],
       lastPollAt: this.lastPollAt,
+      pollMinutes: this.config.pollMinutes,
       serverInput: this.config.serverInput,
       server: origin,
       serverProblem: this.config.serverProblem,

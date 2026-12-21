@@ -132,6 +132,36 @@ test('opens only pages of the configured Fixly site', async () => {
   )
 })
 
+test('validates whole minutes and shows the saved polling interval in both languages', async () => {
+  const requests: number[] = []
+  let current = sampleState()
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => current,
+    'fixly.setPollMinutes': ({ minutes }) => {
+      requests.push(minutes)
+      current = sampleState({ pollMinutes: minutes })
+      return { ok: true, state: current, message: null }
+    }
+  } }) })
+  await view.press({ role: 'button', label: '設定' })
+  const field = { label: '檢查間隔（分鐘）', type: 'Input' }
+  assert.equal(view.find(field)?.props.value, '1')
+  for (const value of ['0', '1.5', '1e2', '1441']) {
+    await view.type(field, value, { replace: true, submit: true })
+    assert.equal(view.find(field)?.props.invalid, true)
+  }
+  assert.deepEqual(requests, [])
+  await view.type(field, '5', { replace: true })
+  await view.press({ role: 'button', text: '套用間隔' })
+  assert.deepEqual(requests, [5])
+  await view.press({ role: 'button', text: 'English' })
+  assert.equal(view.find({ label: 'Interval (minutes)', type: 'Input' })?.props.value, '5')
+  await view.type({ label: 'Interval (minutes)', type: 'Input' }, '12', { replace: true, submit: true })
+  assert.deepEqual(requests, [5, 12])
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
 test('takes the token in a password field and never keeps it in the panel', async () => {
   const tokens: unknown[] = []
   let current = sampleState({ hasToken: false, connection: { state: 'unconfigured', message: '請輸入 Fixly 的 API 權杖。', login: null, checkedAt: 1 } })

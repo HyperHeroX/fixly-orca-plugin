@@ -11,6 +11,7 @@ const messages: Record<string, string> = {
   '無法確認這台主機的 Fixly MCP 已清除。': 'Could not verify Fixly MCP cleanup on this host.',
   '正在清理 Fixly MCP。': 'Fixly MCP cleanup is in progress.',
   '請另行輸入這個站台的 AI 代理權杖。': 'Enter a separate AI agent token for this server.',
+  '請輸入 1 到 1440 的整數。': 'Enter a whole number from 1 to 1440.',
   '開發者': 'Developer',
   '客戶': 'Customer',
   '租戶管理者': 'Tenant administrator',
