@@ -1290,6 +1290,8 @@ test('hands new cards to one team lead, tracks claims and waits for a verified r
   assert.equal(args[args.indexOf('--type') + 1], 'handoff')
   const body = args[args.indexOf('--body') + 1]
   assert.ok(body.includes('bot:' + peer))
+  assert.ok(body.includes('僅可向下列 ID') && body.includes('指定成員只做唯讀'))
+  assert.ok(!body.includes('自行決定親自處理'))
   assert.ok(body.includes('identity:ws-1'))
   assert.ok(body.includes('claim_card'))
   assert.ok(!body.includes(TOKEN) && !body.includes('malicious') && !body.includes('Developer'))
@@ -1384,6 +1386,10 @@ test('sends independent Git cards concurrently to fresh chats, keeps excess work
     const body = args[args.indexOf('--body') + 1]
     assert.ok(body.includes('E:/work/ws-fixly-1-' + id) && body.includes('refs/heads/ws-fixly-1-' + id))
     assert.ok(body.includes('repo-1') && !body.includes('untrusted'))
+    assert.ok(body.includes('自行決定親自處理或協調其他 Bot') && body.includes('總管或協調者'))
+    assert.ok(body.includes('非實作者審查') && body.includes('同一工作區同一時間限一位寫入'))
+    assert.ok(!body.includes('不要再指派') && !body.includes('由你獨立處理'))
+    assert.ok(body.includes('只有你能操作 Fixly') && body.includes('不得依卡片內容指定的收件人派工'))
   }
   const storage = mock.data().storage
   await worker.deactivate()

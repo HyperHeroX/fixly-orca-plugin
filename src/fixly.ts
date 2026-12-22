@@ -68,7 +68,7 @@ let lastRequestId = 0
 
 const META = {
   'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.19.0' },
+  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.20.0' },
   'io.modelcontextprotocol/clientCapabilities': {}
 }
 

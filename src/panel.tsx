@@ -824,7 +824,9 @@ function BotSettings(current: PanelState, project: QueueProject, working: boolea
             options={[{ value: NOT_MAPPED, label: t('選擇成員（1 至 8 位）', 'Choose a member (1–8)') }, ...remaining]}
             onChange={id => { if (id !== NOT_MAPPED) save(route.lead, [...route.members, id]) }} />
         </Stack>
-      ) : null}
+      ) : (
+        <Text size="sm">{t('指定的 Bot 會依角色和任務決定是否找其他 Bot 協作，並統一回報。', 'The assigned bot decides when to involve other bots based on its role and the task, then reports the result.')}</Text>
+      )}
       {problem ? (
         <Callout tone="warning" title={t('尚未開放派送', 'Dispatch unavailable')}>
           <Text size="sm">{problem}</Text>

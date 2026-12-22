@@ -597,6 +597,7 @@ test('chooses a lead and distinct teammates, exposes bot permissions and returns
   assert.deepEqual(changes[3].change.bot?.members, [])
   await view.select({ label: '處理卡片的 agent' }, 'single')
   assert.ok(view.find({ label: '指定 Bot', type: 'Select' }))
+  assert.ok(view.find({ text: /依角色和任務決定/ }))
   await view.select({ label: '處理卡片的 agent' }, 'codex')
   assert.ok(view.find({ label: 'agent 的權限' }))
   assert.deepEqual(view.errors, [])

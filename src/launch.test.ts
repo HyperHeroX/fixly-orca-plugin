@@ -1,3 +1,5 @@
+import { agentPrompt } from './prompt.ts'
+import { botBrief } from './bots.ts'
 import { assert, test } from 'orca/testing'
 import { remoteAgentCommand, shellQuote, validModel, withAgentChoice, withoutPermissionBypass, withPermissionMode } from './launch.ts'
 
@@ -98,4 +100,27 @@ test('starts Codex with -m and model_reasoning_effort', () => {
     remoteAgentCommand('claude', 'a', 'auto', { model: 'fable', effort: '' }),
     "claude --permission-mode auto --no-chrome --model 'fable' -- 'a'"
   )
+})
+
+test('all routes give reporters one clear pause note without private diagnostics or a completion marker', () => {
+  const server = 'https://fixly.test'
+  const target = { environment: 'remote', projectId: 'repo', selector: 'identity:qa', path: '/work/qa', branch: 'qa' }
+  for (const finish of ['comment', 'resolve'] as const) {
+    for (const isolation of ['folder', 'worktree'] as const) {
+      const prompt = agentPrompt(server, 1, 22, finish, isolation)
+      assert.ok(prompt.includes('report_blocked（project_id: 1, card_id: 22）'))
+      assert.ok(prompt.includes('不要用 add_comment 重複貼文') && prompt.includes('不要結案'))
+      assert.ok(prompt.includes('回報者的語言') && prompt.includes('需要誰回覆什麼'))
+      assert.ok(prompt.includes('不貼程式碼') && prompt.includes('不要索取密碼'))
+      for (const mode of ['single', 'team'] as const) {
+        const body = botBrief({ mode, lead: 'owner', members: mode === 'team' ? ['peer'] : [] },
+          target, server, 1, 22, finish, isolation, 'REPORT_MARKER')
+        assert.ok(body.includes(prompt))
+        assert.equal(body.includes('REPORT_MARKER'), finish === 'comment')
+        assert.equal(body.includes('bot:peer'), mode === 'team')
+        assert.equal(body.includes('總管或協調者'), mode === 'single')
+        assert.ok(body.includes('不可用本機同名專案') && body.includes('不要傳遞憑證'))
+      }
+    }
+  }
 })
