@@ -152,9 +152,9 @@ export async function listRemoteProjects(run: CliRun): Promise<RemoteProject[]> 
   return projects
 }
 
-export async function createRemoteWorktree(run: CliRun, environmentId: string, repoId: string, name: string): Promise<RemoteWorktree> {
+export async function createRemoteWorktree(run: CliRun, environmentId: string, repoId: string, name: string, setup?: 'skip'): Promise<RemoteWorktree> {
   const answer = await run(
-    ['worktree', 'create', '--environment', environmentId, '--repo', `id:${repoId}`, '--name', name, '--no-parent'],
+    ['worktree', 'create', '--environment', environmentId, '--repo', `id:${repoId}`, '--name', name, '--no-parent', ...(setup ? ['--setup', setup] : [])],
     180_000
   )
   const worktree = isRecord(answer) && isRecord(answer.worktree) ? answer.worktree : null

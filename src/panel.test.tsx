@@ -601,3 +601,27 @@ test('chooses a lead and distinct teammates, exposes bot permissions and returns
   assert.ok(view.find({ label: 'agent 的權限' }))
   assert.deepEqual(view.errors, [])
 })
+
+test('a local bot mapped to a paired remote project enables manual, bulk and automatic dispatch', async () => {
+  const state = sampleState({ bots: [{ id: 'lead', name: 'Lead', paused: false }] })
+  const project = state.projects[0]
+  project.orcaProjectKey = 'runtime:server|repo'
+  project.orcaProjectLabel = 'Shop (remote)'
+  project.settings.bot = { mode: 'single', lead: 'lead', members: [] }
+  project.settings.autoStart = false
+  const sent: unknown[] = []
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => state,
+    'fixly.start': input => { sent.push(input); return { ok: true, state, message: null } }
+  } }) })
+  const bulk = view.find({ role: 'button', text: '全部交給 Bot（1）' })
+  assert.ok(bulk && !bulk.props.disabled)
+  await view.select({ label: 'Fixly' }, 'projects')
+  assert.ok(view.find({ text: /本機 Bot 會在所選遠端/ }))
+  const auto = view.find({ label: '新卡片自動交給 Bot' })
+  assert.ok(auto && !auto.props.disabled)
+  await view.select({ label: 'Fixly' }, 'queue')
+  await view.press({ role: 'button', text: '交給 Bot' })
+  assert.deepEqual(sent, [{ projectId: 1, cardId: 4 }])
+  assert.deepEqual(view.errors, [])
+})

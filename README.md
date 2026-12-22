@@ -10,7 +10,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 **Board status (v0.17.2).** Open and In progress count cards by Fixly list stage, including cards assigned elsewhere. A blocked card stays in its list and shows the reason. Assign all counts only eligible cards. Dispatch history does not change either count.
 
-**Bot routing (v0.16).** In Projects, map a local Orca project and choose Assigned bot or Bot team with a lead. Select the lead and 1–8 distinct collaborators for a team. Configure Fixly MCP on the responsible bot and enable automatic assignment when ready. Bots use their own permissions. The plugin lists local bots by ID, creates a temporary sender terminal in the target workspace and uses Orca CLI handoff to start a new chat on the selected bot. It closes only that sender. The lead asks members for read-only analysis and verification, checks their replies, makes the changes and reports on the card. This is coordinated through individual chats. No existing group room is required. Git cards are dispatched concurrently in separate worktrees. The plugin verifies the project ID and local checkout, then gives the bot its exact workspace, path and branch to check before claiming. Shared folders allow one writer. Choose 1–8 concurrent cards across projects (default 2). Tested with the Orca 1.4.317 CLI and simulated bot delivery.
+**Bot routing (v0.18).** In Projects, map a local or paired remote Orca project and choose Assigned bot or Bot team with a lead. Select the lead and 1–8 distinct collaborators for a team. Configure Fixly MCP on the responsible bot and enable automatic assignment when ready. Bots use their own permissions. The plugin lists local bots by ID, creates a temporary local terminal for sending the message and uses Orca CLI handoff to start a new chat on the selected bot. It closes only that sender. The lead asks members for read-only analysis and verification, checks their replies, makes the changes and reports on the card. This is coordinated through individual chats. No existing group room is required. Git cards are dispatched concurrently in separate worktrees. The plugin verifies the host, project ID and checkout, then gives the bot its exact workspace, path and branch to check before claiming. For a paired project, the local bot must use the selected remote environment and worktree for file operations, Git and testing. The bot uses its own Fixly MCP connection. Shared folders allow one writer. Choose 1–8 concurrent cards across projects (default 2). Tested with the Orca 1.4.317 CLI and simulated bot delivery.
 
 **Event delivery.** In **Settings → Card event polling**, enter a whole number from 1 to 1440 in **Interval (minutes)** and choose **Apply interval**. The default is one minute. The interval applies to all mapped projects and survives restarts. Use **Refresh** to check immediately. Settings also shows the MCP address and last successful poll. Without an API token no polling occurs. The first poll establishes a cursor. Existing cards stay available for manual assignment. A sent message is not proof of a claim. Check the bot chat and MCP access before retrying an unconfirmed handoff. Removing history never cancels a running bot.
 
@@ -67,13 +67,15 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 ### 指定 Bot 與主控 Bot 群組協作
 
 1. 在「設定」確認網址及權杖。預設向 `https://fixly.ing/mcp` 發送 `events/poll`，事件名稱為 `fixly.card.activity`。請查看上次成功輪詢時間。第一次連線只記錄起點，舊卡片可以手動指派。
-2. 在「專案」選擇對應的本機 Orca 專案。Bot 模式需要有 `bot list`、`orchestration send --chat new` 的 Orca CLI，開發時使用 1.4.317。SSH 專案請沿用原有的 Claude Code 或 Codex。
+2. 在「專案」選擇本機專案或已配對的「遠端 Orca」專案。Bot 模式需要有 `bot list`、`orchestration send --chat new` 的 Orca CLI，開發時使用 1.4.317。若同一個專案有多個來源，請選「遠端 Orca」對應，並保持連線。
 3. 選「指定 Bot」並指定一位，或選「主控 Bot 群組協作」，選一位主控與 1 至 8 位不同的成員。清單來自本機 Orca，以 ID 儲存，名稱變更不會改派。清單改變時按「更新清單」。
 4. 在 Orca 為認領卡片的 Bot 設定相同站台的 Fixly MCP，建議使用僅加入必要專案的開發者帳號。Bot 沿用自己的工具與權限。外掛不會把權杖、卡片標題、留言或附件寫入派送指令。
 5. 選擇留言待審或直接結案。切換至 Bot 模式會關閉自動派送，確認設定後再開啟「新卡片自動交給 Bot」。改派時排隊卡片回到待處理，執行中的工作不會被取消。
-6. 每張卡片都會開新對話，標題包含 Fixly 專案 ID、卡片 ID 與本機專案名稱。Git 卡片可同時派送，外掛先核對工作區是否屬於指定專案，再附上工作區識別碼、絕對路徑與分支，要求 Bot 在認領前重新核對。共用資料夾一次處理一張。對話的實際執行速度與權限由 Orca 和模型供應商決定。
-   外掛核對待處理卡片與 Bot 狀態，為 Git 卡片建立獨立工作區，資料夾專案則沿用原資料夾。外掛用 Orca CLI 建立臨時寄件終端機，以該終端機身分對指定 Bot 開新對話並交付工作，然後關閉寄件終端機。每張卡片占一個處理名額。
+6. 每張卡片都會開新對話，標題包含 Fixly 專案 ID、卡片 ID 與目標專案名稱。Git 卡片可同時派送，外掛先核對工作區是否屬於指定主機與專案，再附上工作區識別碼、絕對路徑與分支，要求 Bot 在認領前重新核對。共用資料夾一次處理一張。對話的實際執行速度與權限由 Orca 和模型供應商決定。
+   外掛核對待處理卡片與 Bot 狀態，為 Git 卡片建立獨立工作區，資料夾專案則沿用原資料夾。外掛用 Orca CLI 在本機建立臨時寄件終端機，以該終端機身分對指定 Bot 開新對話並交付工作，然後關閉寄件終端機。每張卡片占一個處理名額。
 7. 群組協作透過個別 Bot 對話進行。主控 Bot 認領後依專長分派唯讀分析與驗證，等回覆後自行核對、修正與回報。分工與唯讀規則由任務指示要求，實際可用工具與權限由 Orca 設定。請勿授予協作成員不必要的寫入權限。
+   指派給遠端專案的 Bot 仍在本機執行，需要一個本機工作區作為寄件位置。外掛不在寄件終端機輸入指令。Bot 在本機使用 Fixly MCP，透過配對的 Orca 在指定遠端工作區讀寫、執行 Git 與測試。配對中斷、專案路徑改變或工作區核對失敗時停止派送。請先確認這個 Bot 有權操作目標環境。
+
 8. 「已派送」表示 Orca 回傳訊息編號。外掛依 Fixly 事件追蹤認領、受阻、解除認領與結案。留言待審模式透過認領者的留言事件及卡片內本次回報標記辨識完成。超過十分鐘仍未認領、派送結果不明或漏寫標記時，請檢查 Bot 對話與卡片。移除紀錄只停止追蹤，請確認沒有進行中的工作才重試。
 
 ### 自動化

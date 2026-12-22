@@ -1282,7 +1282,7 @@ test('hands new cards to one team lead, tracks claims and waits for a verified r
   assert.ok(body.includes('identity:ws-1'))
   assert.ok(body.includes('claim_card'))
   assert.ok(!body.includes(TOKEN) && !body.includes('malicious') && !body.includes('Developer'))
-  assert.ok(cli.calls.some(args => args.join(' ') === 'terminal close --terminal term_identity:ws-1'))
+  assert.ok(cli.calls.some(args => args.join(' ') === 'terminal close --environment local --terminal term_identity:ws-1'))
   assert.equal(paramsOf(mock, 'workspace.create')[0].agent, undefined)
   assert.equal(paramsOf(mock, 'agent.launch').length, 0)
   const marker = body.match(/<!-- fixly-report-[a-f0-9-]+ -->/)?.[0]
@@ -1409,4 +1409,105 @@ test('a shared folder admits one bot writer and queues the other card', async ()
   assert.ok(cli.sends()[0].some(arg => arg.includes('folder:test') && arg.includes('E:/repo')))
   assert.equal(result.state.projects[0].cards.filter(c => c.queued).length, 1)
   assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+})
+
+function pairedBotCli() {
+  const remote = fakeCli()
+  const control = { wrongHost: false, wrongPath: false, wrongBranch: false, staleRepo: false }
+  const sent: string[][] = []
+  const senders: string[][] = []
+  const closed: string[][] = []
+  main.useOrcaCli(async args => {
+    const [noun, verb] = args
+    const option = (name: string) => args[args.indexOf(name) + 1]
+    if (noun === 'bot') return { bots: [{ id: lead, name: 'Lead', paused: false }, { id: peer, name: 'Peer', paused: false }] }
+    if (noun === 'repo' && verb === 'show') {
+      assert.equal(option('--environment'), ENV)
+      const folder = option('--repo') === 'id:repo-docs'
+      const path = '/srv/repos/acme/' + (folder ? 'docs-site' : 'shop-web')
+      return { repo: { id: option('--repo').slice(3), path: control.staleRepo ? '/wrong' : path, kind: folder ? 'folder' : 'git' } }
+    }
+    if (noun === 'worktree' && verb === 'show') {
+      assert.equal(option('--environment'), ENV)
+      const id = option('--worktree').slice(3)
+      const [repoId, path] = id.split('::')
+      const folder = repoId === 'repo-docs'
+      return { worktree: { id, repoId, path: control.wrongPath ? '/wrong' : path, hostId: 'local', isMainWorktree: folder,
+        branch: folder ? null : control.wrongBranch ? 'refs/heads/main' : 'refs/heads/' + path.split('/').pop(),
+        address: { environment: control.wrongHost ? 'local' : ENV, worktree: 'identity:remote-' + path.split('/').pop() } } }
+    }
+    if (noun === 'terminal' && verb === 'create') {
+      senders.push(args)
+      return { terminal: { handle: 'term_sender_' + senders.length } }
+    }
+    if (noun === 'terminal' && verb === 'close') { closed.push(args); return {} }
+    if (noun === 'orchestration') { sent.push(args); return { messageId: 'msg_' + sent.length } }
+    return remote.run(args)
+  })
+  return { remote, control, sent, senders, closed }
+}
+
+test('paired Git worktrees stay remote while the local lead gets a new chat for each card', async () => {
+  const fake = fakeFixly()
+  fake.cards[1] = [card(4, 'untrusted'), card(6, 'untrusted')]
+  const cli = pairedBotCli()
+  const mock = connected()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'runtime:' + ENV + '|repo-shop' })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: team, autoStart: false } })
+  const result = await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal(cli.sent.length, 2)
+  assert.equal(cli.closed.length, 2)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+  assert.equal(paramsOf(mock, 'agent.launch').length, 0)
+  for (const args of cli.remote.of('worktree', 'create')) {
+    assert.equal(args[args.indexOf('--environment') + 1], ENV)
+    assert.equal(args[args.indexOf('--repo') + 1], 'id:repo-shop')
+    assert.equal(args[args.indexOf('--setup') + 1], 'skip')
+  }
+  for (const args of [...cli.senders, ...cli.sent, ...cli.closed]) assert.equal(args[args.indexOf('--environment') + 1], 'local')
+  assert.ok(cli.senders.every(args => args.includes('folder:test') && !args.includes('--command')))
+  for (const id of [4, 6]) {
+    const run = result.state.runs.find(r => r.cardId === id)
+    assert.ok(run?.remote && run.botStatus === 'sent')
+    const args = cli.sent.find(a => a[a.indexOf('--subject') + 1].startsWith('Fixly 1-' + id))!
+    const body = args[args.indexOf('--body') + 1]
+    assert.ok(args.includes('bot:' + lead) && args.includes('new'))
+    assert.ok(body.includes('bot:' + peer) && body.includes('worktree show --environment ' + ENV))
+    assert.ok(body.includes('terminal create --environment ' + ENV))
+    assert.ok(body.includes('identity:remote-fixly-1-' + id) && body.includes('refs/heads/fixly-1-' + id))
+    assert.ok(!body.includes('E:/repo') && !body.includes(TOKEN) && !body.includes('untrusted'))
+  }
+  const open = await worker.request('fixly.openWorkspace', { projectId: 1, cardId: 4 })
+  assert.ok(open.ok)
+  assert.ok(cli.remote.of('worktree', 'activate')[0].includes(ENV))
+})
+
+test('remote bot dispatch stops on an unexpected project path, environment, checkout or branch', async () => {
+  fakeFixly()
+  const cli = pairedBotCli()
+  worker = await mountWorker(main, { host: connected() })
+  await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'runtime:' + ENV + '|repo-shop' })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single } })
+  for (const field of ['staleRepo', 'wrongHost', 'wrongPath', 'wrongBranch'] as const) {
+    cli.control[field] = true
+    assert.equal((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok, false)
+    cli.control[field] = false
+  }
+  assert.equal(cli.remote.of('worktree', 'create').length, 3)
+  assert.equal(cli.senders.length, 0)
+  assert.equal(cli.sent.length, 0)
+})
+
+test('paired folder single-bot assignment keeps one writer and never creates a local checkout', async () => {
+  const fake = fakeFixly()
+  fake.cards[1] = [card(4, 'One'), card(6, 'Two')]
+  const cli = pairedBotCli()
+  worker = await mountWorker(main, { host: connected() })
+  await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'runtime:' + ENV + '|repo-docs' })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single } })
+  assert.ok((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok)
+  assert.equal((await worker.request('fixly.start', { projectId: 1, cardId: 6 })).ok, false)
+  assert.equal(cli.sent.length, 1)
+  assert.equal(cli.remote.of('worktree', 'create').length, 0)
 })

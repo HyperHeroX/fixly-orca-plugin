@@ -279,11 +279,21 @@ function runLabels(): Record<RunState, { text: string; tone: 'neutral' | 'accent
   }
 }
 
-function botReady(project: QueueProject, current: PanelState): boolean {
+function botProblem(project: QueueProject, current: PanelState): string | null {
   const bot = project.settings.bot
-  return !bot || (Boolean(project.orcaProjectKey?.startsWith('local|')) && Boolean(bot.lead) &&
-    (bot.mode === 'single' || bot.members.length > 0) &&
-    [bot.lead, ...bot.members].every(id => current.bots.some(b => b.id === id && !b.paused)))
+  if (!bot) return null
+  const key = project.orcaProjectKey
+  if (!key) return t('請先選擇處理卡片的 Orca 專案。', 'Choose an Orca project first.')
+  if (key.startsWith('runtime:') && !current.remoteProjects)
+    return t('請在「專案」開啟遠端 Orca 專案清單。', 'Enable remote Orca projects in Projects.')
+  if (!key.startsWith('local|') && !key.startsWith('runtime:'))
+    return t('請改選同一專案的「遠端 Orca」對應。', 'Select the paired remote Orca entry for this project.')
+  if (project.orcaProjectMissing) return t('找不到對應專案，請確認主機連線並重新整理。', 'Check the host connection and refresh the project list.')
+  if (!bot.lead) return t('請先在「專案」選擇 Bot。', 'Choose a bot in Projects.')
+  if (bot.mode === 'team' && !bot.members.length) return t('主控 Bot 至少需要一位協作成員。', 'Add at least one collaborator to the team.')
+  if (![bot.lead, ...bot.members].every(id => current.bots.some(b => b.id === id && !b.paused)))
+    return t('指定的 Bot 或協作成員已暫停或不在清單中，請更新 Bot 清單。', 'A selected bot is paused or missing. Refresh the bot list.')
+  return null
 }
 
 function CardRow(project: QueueProject, card: QueueCard, disabled: boolean) {
@@ -372,7 +382,7 @@ function QueueTab(current: PanelState) {
               <Text size="sm">{t('主機可能未連線，或專案已在 Orca 移除、隱藏。到「專案」分頁重新選擇，或連上主機後重新整理。', 'The host may be offline or the project hidden or removed. Select it again in Projects or reconnect the host and refresh.')}</Text>
             </Callout>
           ) : null}
-          {!botReady(project, current) ? <Text size="sm">{t('請到「專案」確認本機專案、Bot 與協作成員。', 'Check the local project and bot selection in Projects.')}</Text> : null}
+          {!project.orcaProjectMissing && botProblem(project, current) ? <Text size="sm">{botProblem(project, current)}</Text> : null}
           {project.cards.length === 0 ? (
             <Text muted size="sm">{t('沒有開啟的卡片。', 'No open cards.')}</Text>
           ) : (
@@ -382,7 +392,7 @@ function QueueTab(current: PanelState) {
                 size="sm"
                 variant="outline"
                 icon="play"
-                disabled={disabled || !project.orcaProjectKey || project.orcaProjectMissing || !botReady(project, current)}
+                disabled={disabled || !project.orcaProjectKey || project.orcaProjectMissing || Boolean(botProblem(project, current))}
                 onPress={() => startAll(project.projectId)}
               >
                 {t(`全部交給 ${project.settings.bot ? 'Bot' : 'agent'}（${project.cards.filter(canAssign).length}）`, `Assign all (${project.cards.filter(canAssign).length})`)}
@@ -390,7 +400,7 @@ function QueueTab(current: PanelState) {
             </Row> : null}
             <Stack gap="sm">
               {project.cards.map((card) => (
-                CardRow(project, card, disabled || !botReady(project, current))
+                CardRow(project, card, disabled || Boolean(botProblem(project, current)))
               ))}
             </Stack>
             </Stack>
@@ -702,6 +712,7 @@ function projectSummary(project: QueueProject, current: PanelState): string {
 function BotSettings(current: PanelState, project: QueueProject, working: boolean) {
   const route = project.settings.bot
   if (!route) return null
+  const problem = botProblem(project, current)
   const team = route.mode === 'team'
   const save = (lead: string, members: string[]) => changeProject(project.projectId, { bot: { ...route, lead, members } })
   const options = current.bots.slice(0, 495).map(b => ({
@@ -739,10 +750,12 @@ function BotSettings(current: PanelState, project: QueueProject, working: boolea
             onChange={id => { if (id !== NOT_MAPPED) save(route.lead, [...route.members, id]) }} />
         </Stack>
       ) : null}
-      {!botReady(project, current) ? (
+      {problem ? (
         <Callout tone="warning" title={t('尚未開放派送', 'Dispatch unavailable')}>
-          <Text size="sm">{t('請對應本機專案並選擇可用的 Bot。群組另需至少一位協作成員。', 'Map a local project and choose an available bot. Teams need at least one collaborator.')}</Text>
+          <Text size="sm">{problem}</Text>
         </Callout>
+      ) : project.orcaProjectKey?.startsWith('runtime:') ? (
+        <Text size="sm">{t('本機 Bot 會在所選遠端 Orca 專案處理卡片。派送前會核對主機、專案與工作區。', 'The local bot works in the selected remote Orca project. Fixly verifies the host, project and workspace before dispatch.')}</Text>
       ) : null}
       <Text size="sm" muted>{t('每張卡片會開啟新的 Bot 對話。Git 專案每張卡片有獨立工作區，可同時派送。共用資料夾一次處理一張。', 'Each card opens a new bot chat. Git cards can run in parallel in separate worktrees. Shared folders handle one card at a time.')}</Text>
       <Text size="sm" muted>{t('沿用各 Bot 在 Orca 的模型與權限。請先為負責認領的 Bot 設定此站的 Fixly MCP。', 'Each bot uses its own Orca model and permissions. Set up this site’s Fixly MCP on the bot that claims cards.')}</Text>
@@ -814,7 +827,7 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
       <Switch
         label={settings.bot ? t('新卡片自動交給 Bot', 'Automatically assign new cards to bots') : t('新卡片自動交給 agent', 'Auto-start agents on new cards')}
         checked={settings.autoStart}
-        disabled={working || (!settings.autoStart && !botReady(project, current))}
+        disabled={working || (!settings.autoStart && Boolean(botProblem(project, current)))}
         onChange={(checked) => changeProject(project.projectId, { autoStart: checked })}
       />
     </Stack>

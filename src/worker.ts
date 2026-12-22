@@ -16,7 +16,7 @@
 //   the person chose to keep Orca's own agent arguments.
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
-import { botBrief, gitBotTarget, handOff, listBots, type BotTarget } from './bots.ts'
+import { botBrief, gitBotTarget, remoteBotTarget, handOff, listBots, type BotTarget } from './bots.ts'
 import { canAssign, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import {
   FixlyError,
@@ -969,7 +969,10 @@ class FixlyWorker {
 
   private async startBot(connection: Connection, target: Mapping, projectId: number, card: CardSummary, route: BotRoute, finish: Finish) {
     const fail = (message: string, retry = false) => ({ ok: false, message, retry })
-    if (hostOf(target.hostId) !== 'local') return fail('Bot 必須對應本機 Orca 專案。')
+    const host = hostOf(target.hostId)
+    const environment = host.startsWith(RUNTIME) ? host.slice(RUNTIME.length) : null
+    if (host !== 'local' && !environment) return fail('請選擇本機或已配對的遠端 Orca 專案。')
+    if (environment && !this.config.remoteProjects) return fail('請先開啟「列出遠端 Orca 主機上的專案」。')
     if (!route.lead || (route.mode === 'team' && !route.members.length)) return fail('請先選擇 Bot，群組至少需要一位協作成員。')
     const cli = orcaCli()
     if (!cli || !await this.refreshBots()) return fail('無法取得本機 Bot 清單，請檢查 Orca CLI。')
@@ -977,26 +980,48 @@ class FixlyWorker {
     if (!lead || route.members.some(id => !this.bots.some(item => item.id === id && !item.paused))) {
       return fail('選定的 Bot 已暫停或不存在，請重新選擇。')
     }
-    const current = () => !this.stopped && !this.clearingCredentials && connection.origin === this.config.origin &&
+    const current = () => !this.stopped && !this.clearingCredentials && (!environment || this.config.remoteProjects) &&
+      connection.origin === this.config.origin &&
       connection.token === this.token && this.mapping[String(projectId)] === target &&
       JSON.stringify(this.settingsFor(projectId).bot) === JSON.stringify(route)
-    const project = this.localProjects.find(p => p.id === target.orcaProjectId && hostOf(p.hostId) === 'local' && p.kind === target.kind)
-    if (!current() || !project) {
-      return fail('找不到這個 Orca 專案。')
+    if (environment && this.remoteLoading) await this.remoteLoading
+    const projects = environment ? this.remoteList : this.localProjects
+    const project = projects.find(p => p.id === target.orcaProjectId && hostOf(p.hostId) === host && p.kind === target.kind)
+    if (!current() || !project) return fail('找不到這個 Orca 專案。')
+    // Only the local bot receives the assignment. A local terminal provides the
+    // sender handle, never the location in which the card is worked on.
+    let sender: string | null = null
+    if (environment) {
+      const shown = await cli(['repo', 'show', '--environment', environment, '--repo', 'id:' + project.id], 20_000)
+      const repo = isRecord(shown) && isRecord(shown.repo) ? shown.repo : null
+      if (!repo || repo.hidden || repo.id !== project.id || repo.kind !== project.kind || repo.path !== project.path ||
+          (target.path && target.path !== project.path) || !current()) return fail('無法核對目標專案與工作區，未派送給 Bot。')
+      const rows = (await this.workspaceRows(true)).filter(row => hostOf(row.hostId) === 'local' && row.id)
+      const root = rows.find(row => this.localProjects.some(p => hostOf(p.hostId) === 'local' && p.id === row.projectId && p.path === row.path))
+      sender = (root ?? rows[0])?.id ?? null
+      if (!sender) return fail('請先在本機 Orca 開啟一個工作區，供 Bot 傳送派工訊息。')
     }
+    if (!current()) return fail('請先完成 Fixly 連線設定。')
     const folder = target.kind === 'folder'
     const key = runKey(projectId, card.id)
     const isolation = folder ? 'folder' : 'worktree'
-    if (folder && this.folderStarts.has(target.orcaProjectId)) return fail('資料夾正在處理其他卡片。', true)
-    if (folder) this.folderStarts.add(target.orcaProjectId)
+    if (folder && this.folderStarts.has(project.key)) return fail('資料夾正在處理其他卡片。', true)
+    if (folder) this.folderStarts.add(project.key)
     let reserved: string | null = null
     try {
       let workspaceId: string
       let destination: BotTarget | null
-      if (folder) {
+      if (environment) {
+        const created = folder ? null :
+          await createRemoteWorktree(cli, environment, project.id, workspaceName(projectId, card.id), 'skip')
+        const id = created ? created.id : await projectWorkspace(cli, environment, project.id, project.path)
+        if (!id) return fail('找不到這個資料夾專案的工作區。')
+        workspaceId = id
+        destination = await remoteBotTarget(cli, environment, project.id, project.path,
+          created ?? { id, path: project.path, branch: null }).catch(() => null)
+      } else if (folder) {
         const row = (await this.workspaceRows(true)).find(w => w.kind === 'folder' && hostOf(w.hostId) === 'local' && w.projectId === target.orcaProjectId)
         if (!row) return fail('找不到這個資料夾專案的工作區，請先在 Orca 開啟它。')
-        if (Object.values(this.runs).some(r => r.workspaceId === row.id && r.state !== 'done')) return fail('資料夾正在處理其他卡片。', true)
         workspaceId = row.id
         destination = row.path && row.path === project.path
           ? { projectId: project.id, selector: workspaceSelector(row.id), path: row.path, branch: null }
@@ -1008,24 +1033,28 @@ class FixlyWorker {
         workspaceId = created.workspaceId
         destination = await gitBotTarget(cli, workspaceId, project.id, project.path).catch(() => null)
       }
-      if (!destination || !current() || this.botWorkspaces.has(workspaceId) ||
-          Object.values(this.runs).some(run => run.workspaceId === workspaceId && run.state !== 'done')) {
+      const workspaceKey = projectKey(workspaceId, host)
+      const busy = this.botWorkspaces.has(workspaceKey) || Object.values(this.runs).some(run =>
+        run.workspaceId === workspaceId && (run.remote?.environmentId ?? null) === environment && run.state !== 'done')
+      if (folder && busy) return fail('資料夾正在處理其他卡片。', true)
+      if (!destination || !current() || busy) {
         return fail('無法核對目標專案與工作區，未派送給 Bot。')
       }
-      reserved = workspaceId
-      this.botWorkspaces.add(workspaceId)
+      reserved = workspaceKey
+      this.botWorkspaces.add(workspaceKey)
       const marker = '<!-- fixly-report-' + randomUUID() + ' -->'
       const run: Run = {
         projectId, cardId: card.id, ...(card.key ? { key: card.key } : {}), title: card.title,
         agent: 'Bot · ' + lead.name, choice: route.mode === 'team' ? '+' + route.members.length : '',
         workspaceId, isolation, terminalId: null, startedAt: Date.now(), state: 'starting',
+        ...(environment ? { remote: { environmentId: environment } } : {}),
         botStatus: 'pending', ...(finish === 'comment' ? { marker } : {})
       }
       const brief = botBrief(route, destination, connection.origin, projectId, card.id, finish, isolation, marker)
       const label = project.name.replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 48)
       const subject = `Fixly ${projectId}-${card.id} · ${label}`
       try {
-        await handOff(cli, destination.selector, lead.id, subject, brief, async () => {
+        await handOff(cli, sender ?? destination.selector, lead.id, subject, brief, async () => {
           if (!current()) throw new Error('Settings changed')
           // Persist before sending. An interrupted handoff must not be retried blindly.
           this.runs[key] = run
@@ -1050,7 +1079,7 @@ class FixlyWorker {
       return { ok: true, message: null, retry: false }
     } finally {
       if (reserved) this.botWorkspaces.delete(reserved)
-      if (folder) this.folderStarts.delete(target.orcaProjectId)
+      if (folder) this.folderStarts.delete(project.key)
     }
   }
 
