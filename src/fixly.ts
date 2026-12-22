@@ -68,7 +68,7 @@ let lastRequestId = 0
 
 const META = {
   'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.17.0' },
+  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.17.1' },
   'io.modelcontextprotocol/clientCapabilities': {}
 }
 
@@ -222,6 +222,7 @@ export async function callTool(connection: Connection, tool: string, args: Recor
 }
 
 export interface FixlyList {
+  stage: 'todo' | 'doing' | 'done' | null
   id: number
   name: string
 }
@@ -240,6 +241,9 @@ export interface ProjectsAnswer {
 }
 
 export interface CardSummary {
+  listId: number | null
+  assignee: string | null
+  blockedReason: string | null
   id: number
   /** What people call the card on the board: `#12`, or `FX-12` with a project code; null on an older Fixly. */
   key: string | null
@@ -263,6 +267,10 @@ function count(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
 }
 
+function listStage(value: unknown): FixlyList['stage'] {
+  return value === 'todo' || value === 'doing' || value === 'done' ? value : null
+}
+
 export function parseProjects(value: unknown): ProjectsAnswer {
   if (!isRecord(value) || !Array.isArray(value.projects)) throw new FixlyError('protocol', 'Fixly 的專案清單格式不正確。')
   const projects: FixlyProject[] = []
@@ -273,7 +281,7 @@ export function parseProjects(value: unknown): ProjectsAnswer {
     const lists = Array.isArray(item.lists)
       ? item.lists.flatMap((list) => {
           const listId = isRecord(list) ? id(list.id) : null
-          return listId === null || !isRecord(list) ? [] : [{ id: listId, name: plainText(list.name, 60) }]
+          return listId === null || !isRecord(list) ? [] : [{ id: listId, name: plainText(list.name, 60), stage: listStage(list.stage) }]
         })
       : []
     const role = plainText(item.role, 40)
@@ -292,6 +300,9 @@ export function parseCards(value: unknown): CardSummary[] {
     const created = typeof item.created === 'string' ? Date.parse(item.created) : Number.NaN
     cards.push({
       id: cardId,
+      listId: id(item.list_id),
+      assignee: plainText(item.assignee, 120) || null,
+      blockedReason: plainText(item.blocked_reason, 240) || null,
       key: cardKey(item.key),
       title: plainText(item.title, 120),
       listName: plainText(item.list_name, 60),
@@ -307,9 +318,43 @@ export function listProjects(connection: Connection): Promise<ProjectsAnswer> {
   return callTool(connection, 'list_projects', {}).then(parseProjects)
 }
 
-/** Cards nobody has claimed yet and that are not resolved. */
-export function listWaitingCards(connection: Connection, projectId: number): Promise<CardSummary[]> {
-  return callTool(connection, 'list_cards', { project_id: projectId, unclaimed_only: true }).then(parseCards)
+export interface BoardCards {
+  waiting: CardSummary[]
+  assigned: CardSummary[]
+  progress: CardSummary[]
+}
+
+/** Read one board snapshot for both tabs. Use list stages, independent of list names or locale. */
+export async function listBoardCards(connection: Connection, project: FixlyProject): Promise<BoardCards> {
+  const fetchCards = async (listId?: number) => parseCards(await callTool(connection, 'list_cards', {
+    project_id: project.id, unclaimed_only: false, include_resolved: false,
+    ...(listId === undefined ? {} : { list_id: listId })
+  }))
+  const stages = new Map(project.lists.map(list => [list.id, list.stage]))
+  const cards = await fetchCards()
+  // Fixly caps a result at 300. A full first list must not hide later lists.
+  if (cards.length === 300 && project.lists.length > 1) {
+    const loaded = new Set(cards.map(card => card.id))
+    const last = project.lists.findIndex(list => list.id === cards[299].listId)
+    for (const list of project.lists.slice(Math.max(last, 0))) {
+      if (list.stage === 'done') continue
+      for (const card of await fetchCards(list.id)) {
+        if (!loaded.has(card.id)) {
+          loaded.add(card.id)
+          cards.push(card)
+        }
+      }
+    }
+  }
+  const board: BoardCards = { waiting: [], assigned: [], progress: [] }
+  for (const card of cards) {
+    const stage = card.listId === null ? null : stages.get(card.listId)
+    if (stage === 'done') continue
+    if (stage === 'doing' || card.blockedReason) board.progress.push(card)
+    else if (card.assignee) board.assigned.push(card)
+    else board.waiting.push(card)
+  }
+  return board
 }
 
 export type ActivityKind =

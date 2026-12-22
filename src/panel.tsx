@@ -35,6 +35,7 @@ import { englishMessage } from './english.ts'
 import { DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import type {
   AgentName,
+  BoardProgress,
   Focus,
   HostView,
   ModelOption,
@@ -389,15 +390,48 @@ function QueueTab(current: PanelState) {
             </Stack>
             </Stack>
           )}
+          {project.assigned?.length ? (
+            <Stack gap="sm">
+              <Text muted size="sm">{t(`已指派，仍在待處理列表（${project.assigned.length}）`, `Assigned in to-do lists (${project.assigned.length})`)}</Text>
+              {project.assigned.map(card => BoardRow(card, true))}
+            </Stack>
+          ) : null}
         </Card>
       ))}
     </Stack>
   )
 }
 
-function RunRow(run: RunView) {
+function BoardInfo(card: BoardProgress) {
+  return (
+    <Stack gap="xs">
+      <Text muted size="xs">{[card.projectName, card.listName, card.assignee].filter(Boolean).join(' · ')}</Text>
+      {card.blockedReason ? <Text size="sm">{card.blockedReason}</Text> : null}
+    </Stack>
+  )
+}
+
+function BoardRow(card: BoardProgress, assigned = false) {
+  return (
+    <Box key={`board-${card.projectId}-${card.cardId}`} border radius="md" padding="sm">
+      <Stack gap="xs">
+        <Text weight="medium">{[cardNumber(card.key, card.cardId), card.title].filter(Boolean).join(' · ')}</Text>
+        <Row gap="xs" align="center" wrap>
+          {assigned ? <Badge>{t('已指派', 'Assigned')}</Badge> : card.blockedReason
+            ? <Badge tone="warning">{t('等待回應', 'Awaiting response')}</Badge>
+            : <Badge tone="accent">{t('處理中', 'In progress')}</Badge>}
+          <Badge>Fixly</Badge>
+        </Row>
+        {BoardInfo(card)}
+        <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(card.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button>
+      </Stack>
+    </Box>
+  )
+}
+
+function RunRow(run: RunView, board?: BoardProgress) {
   // Running but not yet claimed in Fixly: the board still shows the card where it was.
-  const unclaimed = !run.blocked && run.claimed === false && run.state !== 'done'
+  const unclaimed = !board && !run.blocked && run.claimed === false && run.state !== 'done'
   const botLabels = {
     sent: run.state === 'waiting' ? t('尚未認領，請檢查 Bot', 'Unclaimed · check bot') : t('已派送，等待認領', 'Sent · awaiting claim'), pending: t('派送中', 'Sending'),
     claimed: t('卡片已認領', 'Card claimed'), reported: t('已回報，待審查', 'Reported · awaiting review'),
@@ -415,12 +449,16 @@ function RunRow(run: RunView) {
         <Text weight="medium">{run.title || t(`卡片 ${cardNumber(run.key, run.cardId)}`, `Card ${cardNumber(run.key, run.cardId)}`)}</Text>
         <Row gap="xs" wrap align="center">
           <Badge tone={label.tone}>{label.text}</Badge>
+          {board?.blockedReason
+            ? <Badge tone="warning">{t('等待回應', 'Awaiting response')}</Badge>
+            : board && run.state === 'done' ? <Badge tone="accent">{t('看板處理中', 'Open in Fixly')}</Badge> : null}
           {run.remote ? <Badge>{t('遠端', 'Remote')}</Badge> : null}
           {run.isolation === 'folder' ? <Badge>{t('資料夾', 'Folder')}</Badge> : null}
           <Text muted size="xs">{`${cardNumber(run.key, run.cardId)} · ${run.agent}${run.choice ? ` · ${run.choice}` : ''}`}</Text>
           <RelativeTime at={run.startedAt} muted />
         </Row>
-        {run.blocked ? (
+        {board ? BoardInfo(board) : null}
+        {run.blocked && !board?.blockedReason ? (
           <Text muted size="xs">{t('agent 已在卡片說明原因並標記「無法處理」。發布者或管理員補充資訊或做出決定後，在 Fixly 按「恢復處理」，再開啟工作區請 agent 繼續。', 'The agent explained the blocker on the card. After the reporter or admin responds, resume the card in Fixly and ask the agent to continue in its workspace.')}</Text>
         ) : null}
         {run.botStatus && unclaimed ? (
@@ -448,21 +486,27 @@ function RunRow(run: RunView) {
   )
 }
 
-function shownRuns(current: PanelState): RunView[] {
-  const { ids } = shownProjects(current)
-  return ids ? current.runs.filter((run) => ids.has(run.projectId)) : current.runs
+/** A Fixly card can have a local workspace as well. Show its actions and board status together. */
+function shownWork(current: PanelState, ids: Set<number> | null) {
+  const key = (item: BoardProgress | RunView) => `${item.projectId}:${item.cardId}`
+  const board = new Map((current.progress ?? []).filter(card => !ids || ids.has(card.projectId)).map(card => [key(card), card]))
+  const runs = current.runs.filter(run => !ids || ids.has(run.projectId)).map(run => {
+    const card = board.get(key(run))
+    board.delete(key(run))
+    return { run, card, active: Boolean(card || run.blocked || run.state !== 'done') }
+  })
+  return { board: [...board.values()], runs, count: board.size + runs.filter(item => item.active).length }
 }
 
-function RunsTab(current: PanelState) {
-  const runs = shownRuns(current)
-  if (runs.length === 0) {
-    return <EmptyState icon="agent" title={t('還沒有交給 agent 的卡片', 'No cards assigned yet')} description={t('在「待處理」按「交給 agent」後，會在這裡看到進度。', 'Choose Assign to agent under Queue to track progress here.')} />
+function RunsTab(work: ReturnType<typeof shownWork>) {
+  if (!work.board.length && !work.runs.length) {
+    return <EmptyState icon="agent" title={t('目前沒有處理中的卡片', 'No cards in progress')} description={t('這裡會顯示 Fixly 看板上處理中、等待回應的卡片與本機派送紀錄。', 'Cards in progress or awaiting a response on Fixly appear here alongside local assignments.')} />
   }
   return (
     <Stack gap="sm">
-      {runs.map((run) => (
-        RunRow(run)
-      ))}
+      {work.board.map(card => BoardRow(card))}
+      {work.runs.filter(item => item.active).map(({ run, card }) => RunRow(run, card))}
+      {work.runs.filter(item => !item.active).map(({ run }) => RunRow(run))}
     </Stack>
   )
 }
@@ -955,6 +999,7 @@ export default function Panel() {
   if (!current) return <Spinner label={t('載入 Fixly 中', 'Loading Fixly')} />
   const connection = current.connection
   const { ids } = shownProjects(current)
+  const work = shownWork(current, ids)
   const waiting = current.projects.reduce(
     (sum, project) => sum + (project.orcaProjectKey && (!ids || ids.has(project.projectId)) ? project.cards.length : 0),
     0
@@ -997,8 +1042,8 @@ export default function Panel() {
         <Tab value="queue" label={t(`待處理（${waiting}）`, `Queue (${waiting})`)}>
           {QueueTab(current)}
         </Tab>
-        <Tab value="runs" label={t(`處理中（${shownRuns(current).filter((run) => run.state !== 'done' || run.blocked).length}）`, `In progress (${shownRuns(current).filter((run) => run.state !== 'done' || run.blocked).length})`)}>
-          {RunsTab(current)}
+        <Tab value="runs" label={t(`處理中（${work.count}）`, `In progress (${work.count})`)}>
+          {RunsTab(work)}
         </Tab>
         <Tab value="projects" label={t('專案', 'Projects')}>
           {ProjectsTab(current)}

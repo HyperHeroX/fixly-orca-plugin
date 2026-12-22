@@ -168,6 +168,7 @@ test('card text from reporters is flattened and bounded', () => {
     id: 3,
     key: null,
     title: 'a b',
+    listId: null, assignee: null, blockedReason: null,
     listName: '開啟',
     created: Date.parse('2026-12-11T05:30:56Z'),
     comments: 2,

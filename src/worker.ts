@@ -23,7 +23,8 @@ import {
   callTool,
   cardKey,
   listProjects,
-  listWaitingCards,
+  listBoardCards,
+  type BoardCards,
   normalizeServer,
   plainText,
   pollEvents,
@@ -255,7 +256,7 @@ class FixlyWorker {
   private secretsAvailable = true
   private connection: PanelState['connection'] = { state: 'unconfigured', message: null, login: null, checkedAt: null }
   private projects: FixlyProject[] = []
-  private cards = new Map<number, CardSummary[]>()
+  private cards = new Map<number, BoardCards>()
   private orcaProjects: OrcaProject[] = []
   private localProjects: OrcaProject[] = []
   private remoteList: OrcaProject[] = []
@@ -436,6 +437,7 @@ class FixlyWorker {
     const run = (async () => {
       await this.cycling?.catch(() => undefined)
       await this.draining?.catch(() => undefined)
+      const previousToken = this.token
       const previous = this.config.origin
       this.config = await this.readConfig()
       const origin = this.config.origin
@@ -468,6 +470,10 @@ class FixlyWorker {
         if (Object.values(this.projectSettings ?? {}).some(settings => settings.bot)) await this.refreshBots()
         this.runs = this.readRuns(await this.orca.storage.get(runsKey(origin)).catch(() => null))
         this.queue = this.readQueue(await this.orca.storage.get(queueKey(origin)).catch(() => null))
+      }
+      if (!this.token || previousToken !== this.token) {
+        this.projects = []
+        this.cards.clear()
       }
       await this.loadOrcaProjects()
     })()
@@ -700,16 +706,16 @@ class FixlyWorker {
     this.setConnection('error', message, this.connection.login)
   }
 
-  /** Reads project names and the waiting cards of every mapped project. */
+  /** Reads project names and the open cards of every mapped project. */
   private async refresh(connection: Connection): Promise<void> {
     const answer = await listProjects(connection)
     this.projects = answer.projects
     await this.keepProjectSettings(connection.origin)
     this.connection.login = answer.login || null
-    const next = new Map<number, CardSummary[]>()
+    const next = new Map<number, BoardCards>()
     for (const project of answer.projects) {
       if (!this.mapping[String(project.id)]) continue
-      next.set(project.id, await listWaitingCards(connection, project.id))
+      next.set(project.id, await listBoardCards(connection, project))
     }
     this.cards = next
     this.lastRefresh = Date.now()
@@ -1075,11 +1081,13 @@ class FixlyWorker {
     this.starting.add(key)
     try {
       // Read the list again: the card may have been claimed since the panel drew it.
-      const waiting = await listWaitingCards(connection, fixlyProject)
+      const project = this.projects.find(item => item.id === fixlyProject)
+      if (!project) return fail('請先完成 Fixly 連線設定。')
+      const board = await listBoardCards(connection, project)
       if (this.stopped || connection.origin !== this.config.origin || connection.token !== this.token ||
           this.mapping[String(fixlyProject)] !== target) return fail('請先完成 Fixly 連線設定。')
-      this.cards.set(fixlyProject, waiting)
-      const summary = waiting.find((item) => item.id === card)
+      this.cards.set(fixlyProject, board)
+      const summary = board.waiting.find((item) => item.id === card)
       if (!summary) {
         this.publish()
         return fail('這張卡片已被認領、已結案或不存在。')
@@ -1374,7 +1382,7 @@ class FixlyWorker {
     await this.settle()
     const project = positiveId(projectId)
     if (project === null || !this.mapping[String(project)]) return this.outcome(false, '請先在「專案」分頁為這個 Fixly 專案選擇 Orca 專案。')
-    const cards = (this.cards.get(project) ?? []).filter((card) => !this.activeRun(project, card.id))
+    const cards = (this.cards.get(project)?.waiting ?? []).filter((card) => !this.activeRun(project, card.id))
     const added = this.enqueue(cards.map((card) => ({ projectId: project, cardId: card.id })))
     await this.saveQueue()
     await this.drainQueue()
@@ -1586,7 +1594,7 @@ class FixlyWorker {
   private waitingCount(): number {
     let total = 0
     for (const [projectId, cards] of this.cards) {
-      total += cards.filter((card) => !this.activeRun(projectId, card.id)).length
+      total += cards.waiting.filter((card) => !this.activeRun(projectId, card.id)).length
     }
     return total
   }
@@ -1604,6 +1612,12 @@ class FixlyWorker {
 
   state(): PanelState {
     const origin = this.config.origin
+    const boardCard = (project: FixlyProject, card: CardSummary) => ({
+      projectId: project.id, projectName: project.name, cardId: card.id,
+      key: card.key, title: card.title, listName: card.listName,
+      assignee: card.assignee, blockedReason: card.blockedReason,
+      url: origin ? cardUrl(origin, project.id, card.id) : ''
+    })
     const projects = this.projects.map((project) => {
       const mapped = this.mapping[String(project.id)]
       const key = mapped ? projectKey(mapped.orcaProjectId, mapped.hostId) : null
@@ -1616,7 +1630,10 @@ class FixlyWorker {
       orcaProjectKey: key,
       orcaProjectLabel: mapped ? (orcaProject?.label ?? `${mapped.orcaProjectId}（${hostLabel(mapped.hostId)}）`) : null,
       orcaProjectMissing: Boolean(mapped && !orcaProject),
-      cards: (this.cards.get(project.id) ?? [])
+      assigned: (this.cards.get(project.id)?.assigned ?? [])
+        .filter(card => !this.activeRun(project.id, card.id))
+        .map(card => boardCard(project, card)),
+      cards: (this.cards.get(project.id)?.waiting ?? [])
         .filter((card) => !this.activeRun(project.id, card.id))
         .slice(0, 100)
         .map((card) => ({
@@ -1626,12 +1643,15 @@ class FixlyWorker {
         }))
       }
     })
+    const progress = this.projects.flatMap(project =>
+      this.mapping[String(project.id)] ? (this.cards.get(project.id)?.progress ?? []).map(card => boardCard(project, card)) : []
+    )
     const runs: RunView[] = Object.values(this.runs)
       .sort((a, b) => b.startedAt - a.startedAt)
       .map((run) => {
         // The waiting list holds unclaimed cards, so a card still in it has
         // not been claimed yet: the agent is starting, asking, or cannot reach Fixly.
-        const waiting = this.cards.get(run.projectId)
+        const waiting = this.cards.get(run.projectId)?.waiting
         const listed = waiting?.find((card) => card.id === run.cardId)
         return {
         projectId: run.projectId,
@@ -1652,6 +1672,7 @@ class FixlyWorker {
         }
       })
     return {
+      progress,
       bots: [...this.bots],
       lastPollAt: this.lastPollAt,
       pollMinutes: this.config.pollMinutes,
@@ -1683,9 +1704,8 @@ class FixlyWorker {
 
   private async updateStatusBar(): Promise<void> {
     const waiting = this.waitingCount()
-    const needsPerson = Object.values(this.runs).some(
-      (run) => run.state === 'blocked' || run.state === 'waiting' || run.blocked
-    )
+    const needsPerson = [...this.cards.values()].some(board => board.progress.some(card => card.blockedReason)) ||
+      Object.values(this.runs).some(run => run.state === 'blocked' || run.state === 'waiting' || run.blocked)
     const state = this.connection.state
     const tone =
       state === 'error' ? 'danger' : needsPerson ? 'warning' : state === 'ok' && waiting > 0 ? 'accent' : 'neutral'

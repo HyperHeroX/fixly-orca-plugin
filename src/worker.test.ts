@@ -85,7 +85,8 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
     if (body.params.name === 'get_card') return sse(body.id, tool(fake.report ?? 'No report'))
     if (body.params.name === 'list_projects') return sse(body.id, tool({ agent: 'agent@example.com', projects: fake.projects }))
     if (body.params.name === 'list_cards') {
-      assert.equal(body.params.arguments.unclaimed_only, true)
+      assert.equal(body.params.arguments.unclaimed_only, false)
+      assert.equal(body.params.arguments.include_resolved, false)
       return sse(body.id, tool({ cards: fake.cards[body.params.arguments.project_id] ?? [] }))
     }
     return new Response('{}', { status: 400 })
@@ -281,6 +282,32 @@ test('lists only waiting cards of projects mapped to an Orca project', async () 
   )
   assert.equal(state.projects[0].cards[0].url, `${ORIGIN}/projects/1/bugs/4`)
   assert.ok(!fake.seen.some((request) => request.name === 'list_cards' && request.url !== `${ORIGIN}/mcp`))
+})
+
+test('keeps work from Fixly in progress without creating local runs or dispatching it again', async () => {
+  const fake = fakeFixly()
+  fake.projects = [{ id: 1, name: 'Board', lists: [
+    { id: 1, name: 'Inbox', stage: 'todo' }, { id: 2, name: 'QA', stage: 'doing' }, { id: 3, name: 'Closed', stage: 'done' }
+  ] }]
+  const open = { ...card(4, 'Open'), list_id: 1 }
+  fake.cards[1] = [
+    open, { ...card(5, 'Awaiting'), list_id: 2, blocked_reason: 'Need details', assignee: 'a@test.invalid' },
+    { ...card(6, 'Renamed list'), list_id: 2 }, { ...card(7, 'Claimed'), list_id: 1, assignee: 'b@test.invalid' },
+    { ...card(8, 'Done'), list_id: 3, assignee: 'a@test.invalid' }
+  ]
+  const mock = connected()
+  worker = await mountWorker(main, { host: mock })
+  const initial = await worker.request('fixly.state')
+  assert.deepEqual(initial.projects[0].cards.map(c => c.id), [4])
+  assert.deepEqual(initial.progress?.map(c => c.cardId), [5, 6])
+  assert.deepEqual(initial.projects[0].assigned?.map(c => c.cardId), [7])
+  assert.equal(initial.progress?.[0].blockedReason, 'Need details')
+  assert.equal(initial.progress?.[0].key, '#4')
+  assert.equal(initial.runs.length, 0)
+  assert.equal((await worker.request('fixly.start', { projectId: 1, cardId: 5 })).ok, false)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+  fake.cards[1] = [open]
+  assert.deepEqual((await worker.request('fixly.refresh')).state.progress, [])
 })
 
 test('hands a card to the agent without putting reporter text in the prompt', async () => {

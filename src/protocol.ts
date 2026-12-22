@@ -60,6 +60,19 @@ export interface ProjectSettingsChange {
   autoStart?: boolean
 }
 
+/** On the Fixly board, including work started on another machine. Never an Orca launch. */
+export interface BoardProgress {
+  projectId: number
+  cardId: number
+  key: string | null
+  title: string
+  projectName: string
+  listName: string
+  assignee: string | null
+  blockedReason: string | null
+  url: string
+}
+
 export interface QueueProject {
   projectId: number
   name: string
@@ -72,6 +85,8 @@ export interface QueueProject {
   /** Mapped, but Orca no longer lists that project (removed, hidden or its host is not connected). */
   orcaProjectMissing: boolean
   cards: QueueCard[]
+  /** Assigned in an open list. Only the unassigned queue may be dispatched. */
+  assigned?: BoardProgress[]
 }
 
 /** `worktree`: a new branch and worktree in a Git project; `folder`: the agent works in a folder project as is. */
@@ -154,6 +169,7 @@ export interface PanelState {
   remoteProjects: boolean
   projects: QueueProject[]
   orcaProjects: OrcaProjectOption[]
+  progress?: BoardProgress[]
   runs: RunView[]
 }
 

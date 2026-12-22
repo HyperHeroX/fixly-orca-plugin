@@ -61,6 +61,26 @@ test('lists waiting cards and hands one to the agent on a press', async () => {
   assert.deepEqual(view.refusals, [])
 })
 
+test('board-only progress shows a waiting card with its reason and no workspace actions', async () => {
+  const current = twoProjects()
+  const card = { projectId: 1, cardId: 5, key: '#4', title: 'Login', projectName: 'QA', listName: 'Doing',
+    assignee: 'alice', blockedReason: 'Need details', url: ORIGIN + '/projects/1/bugs/5' }
+  current.progress = [card, { ...card, projectId: 3, projectName: 'Other', title: 'Unrelated' }]
+  view = await mount(panel, { host: mockHost({ requests: { 'fixly.state': () => current } }) })
+  await view.select({ label: '顯示專案' }, '1')
+  await view.select({ label: 'Fixly' }, 'runs')
+  assert.ok(view.find({ text: '#4 · Login' }))
+  assert.ok(view.find({ text: 'QA · Doing · alice' }))
+  assert.ok(view.find({ text: '等待回應' }))
+  assert.ok(view.find({ text: 'Need details' }))
+  assert.equal(view.find({ text: /Unrelated/ }), null)
+  assert.equal(view.find({ text: '開啟工作區' }), null)
+  assert.equal(view.find({ text: '移除紀錄' }), null)
+  await view.press({ role: 'button', text: 'English' })
+  assert.ok(view.find({ text: 'Awaiting response' }))
+  assert.deepEqual(view.errors, [])
+})
+
 test('shows a run as 處理中 once the card is claimed in Fixly', async () => {
   const run = {
     projectId: 1,
@@ -78,11 +98,15 @@ test('shows a run as 處理中 once the card is claimed in Fixly', async () => {
     startedAt: 1_765_000_000_000,
     url: `${ORIGIN}/projects/1/bugs/4`
   }
-  const host = mockHost({ requests: { 'fixly.state': () => sampleState({ runs: [run] }) } })
+  const progress = [{ projectId: 1, cardId: 4, key: 'FX-3', title: 'Joined', projectName: 'QA', listName: 'Doing',
+    assignee: 'alice', blockedReason: null, url: run.url }]
+  const host = mockHost({ requests: { 'fixly.state': () => sampleState({ runs: [run], progress }) } })
   view = await mount(panel, { host })
   await view.select({ label: 'Fixly' }, 'runs')
   assert.ok(view.find({ text: '處理中' }))
   assert.ok(view.find({ text: /^FX-3 · claude · opus · high/ }))
+  assert.ok(view.find({ text: 'QA · Doing · alice' }))
+  assert.equal(view.find({ text: 'FX-3 · Joined' }), null)
   assert.equal(view.find({ text: '等待認領' }), null)
   assert.equal(view.find({ text: /agent 還沒在 Fixly 認領/ }), null)
   assert.deepEqual(view.errors, [])
