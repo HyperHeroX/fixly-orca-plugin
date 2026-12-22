@@ -16,7 +16,7 @@
 //   the person chose to keep Orca's own agent arguments.
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
-import { botBrief, gitBotTarget, remoteBotTarget, handOff, listBots, openBotChat, type BotTarget } from './bots.ts'
+import { botBrief, gitBotTarget, remoteBotTarget, handOff, findBotChat, listBots, openBotChat, type BotTarget } from './bots.ts'
 import { canAssign, isMine, type ManualCard, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import {
   FixlyError,
@@ -28,6 +28,8 @@ import {
   normalizeServer,
   plainText,
   pollEvents,
+  receipt,
+  type Approval,
   validToken,
   type CardSummary,
   type Connection,
@@ -43,7 +45,7 @@ import {
   type AgentChoice,
   type PermissionMode
 } from './launch.ts'
-import { agentPrompt, cardUrl, promptMarker, workspaceName, type Finish } from './prompt.ts'
+import { agentPrompt, continuation, cardUrl, promptMarker, workspaceName, type Finish } from './prompt.ts'
 import { applyChange, botId, choiceOf, copySettings, defaultProjectSettings, readAllSettings } from './project-settings.ts'
 import type {
   BotOption,
@@ -170,6 +172,7 @@ function choiceLabel(choice: AgentChoice): string {
 type Run = {
   botStatus?: RunView['botStatus']
   chat?: { lead: string; subject: string }
+  checkout?: { path: string; branch: string | null }
   marker?: string
   claimant?: string
   projectId: number
@@ -529,6 +532,9 @@ class FixlyWorker {
           botStatus: (entry.botStatus === 'pending' ? 'unknown' : entry.botStatus) as RunView['botStatus'],
           ...(isRecord(entry.chat) && botId(entry.chat.lead) && typeof entry.chat.subject === 'string'
             ? { chat: { lead: entry.chat.lead, subject: entry.chat.subject } } : {}),
+          ...(isRecord(entry.checkout) && typeof entry.checkout.path === 'string' &&
+            (entry.checkout.branch === null || typeof entry.checkout.branch === 'string')
+            ? { checkout: { path: entry.checkout.path, branch: entry.checkout.branch } } : {}),
           ...(typeof entry.marker === 'string' ? { marker: entry.marker } : {}),
           ...(typeof entry.claimant === 'string' ? { claimant: entry.claimant } : {})
         } : {}),
@@ -667,9 +673,11 @@ class FixlyWorker {
     try {
       if (this.needsRefresh || Date.now() - this.lastRefresh > FULL_REFRESH_MS) await this.refresh(connection)
       let changed = false
+      let approvals: Approval[] = []
       for (let page = 0; page < MAX_POLL_PAGES; page += 1) {
         const firstPoll = this.cursor === null
         const answer = await pollEvents(connection, this.cursor)
+        approvals = answer.approvals ?? []
         changed = await this.absorb(connection, answer, firstPoll) || changed
         if (answer.events.length) {
           await this.saveQueue()
@@ -682,6 +690,7 @@ class FixlyWorker {
         if (!answer.hasMore) break
       }
       if (changed) await this.refresh(connection)
+      for (const approval of approvals) await this.continueApproved(connection, approval)
       for (const run of Object.values(this.runs)) {
         if (run.botStatus === 'sent' && run.state === 'working' && Date.now() - run.startedAt > 10 * 60_000) {
           run.state = 'waiting'
@@ -696,6 +705,102 @@ class FixlyWorker {
       this.failed(error)
     }
     this.publish()
+  }
+
+  /** Only an explicit server approval may wake an existing assignment.
+   * Claim its delivery after verifying the original destination, never on a comment. */
+  private async continueApproved(connection: Connection, approval: Approval): Promise<void> {
+    const { projectId, cardId } = approval
+    const key = runKey(projectId, cardId)
+    const run = this.runs[key]
+    const target = this.mapping[String(projectId)]
+    const cli = orcaCli()
+    if (!cli || !run || !target || this.starting.has(key) || run.blocked ||
+        (run.state === 'done' && this.activeCount() >= this.config.maxAgents)) return
+    const host = hostOf(target.hostId)
+    const environment = run.remote?.environmentId ?? 'local'
+    if (host !== (run.remote ? RUNTIME + environment : 'local') || (run.remote && !this.config.remoteProjects)) return
+    if (Object.values(this.runs).some(other => other !== run && other.workspaceId === run.workspaceId &&
+      other.remote?.environmentId === run.remote?.environmentId && other.state !== 'done')) return
+    const route = this.settingsFor(projectId).bot
+    const original = run.chat
+    if (run.claimant && !isMine(run.claimant, this.connection.login)) return
+    if (original ? route?.lead !== original.lead || !['reported', 'claimed', 'stopped', 'unknown'].includes(run.botStatus ?? '')
+      : route || run.botStatus || !run.terminalId?.startsWith('term_')) return
+    const current = () => !this.stopped && !this.clearingCredentials && connection.origin === this.config.origin &&
+      connection.token === this.token && this.runs[key] === run && this.mapping[String(projectId)] === target &&
+      JSON.stringify(route) === JSON.stringify(this.settingsFor(projectId).bot)
+    let claimed = false
+    let delivered = false
+    this.starting.add(key)
+    try {
+      const result = await cli(['worktree', 'show', '--environment', environment, '--worktree', workspaceSelector(run.workspaceId)], 20_000)
+      const row = isRecord(result) && isRecord(result.worktree) ? result.worktree : null
+      const address = row && isRecord(row.address) ? row.address : null
+      const oldBranch = workspaceName(projectId, cardId)
+      const branch = typeof row?.branch === 'string' ? row.branch.split('/').pop() : null
+      const suffix = original?.subject.split(' · ')[1]
+      if (!row || row.repoId !== target.orcaProjectId || row.id !== run.workspaceId || row.isArchived ||
+        (row.hostId && row.hostId !== 'local') || (run.remote && address?.environment !== environment) ||
+        (run.checkout && (row.path !== run.checkout.path || (row.branch ?? null) !== run.checkout.branch)) ||
+        (!run.checkout && run.isolation === 'worktree' && branch !== oldBranch && branch !== oldBranch + '-' + suffix) ||
+        (run.isolation === 'worktree' && (row.isMainWorktree !== false || !row.branch)) ||
+        (run.isolation === 'folder' && !run.checkout && (!target.path || row.path !== target.path))) throw new Error('Workspace mismatch')
+      let sender = run.workspaceId
+      let chat = ''
+      if (original) {
+        if (!(await listBots(cli)).some(b => b.id === original.lead && !b.paused)) throw new Error('Unavailable bot')
+        chat = await findBotChat(cli, original.lead, original.subject)
+        if (run.remote) {
+          const local = (await this.workspaceRows(true)).find(w => hostOf(w.hostId) === 'local' && w.id)
+          if (!local) throw new Error('No local sender')
+          sender = local.id
+        }
+      } else {
+        const term = await cli(['terminal', 'show', '--environment', environment, '--terminal', run.terminalId!], 20_000)
+        const terminal = isRecord(term) && isRecord(term.terminal) ? term.terminal : null
+        if (!terminal || terminal.handle !== run.terminalId || terminal.worktreeId !== run.workspaceId ||
+            terminal.exited || terminal.closed) throw new Error('No live terminal')
+      }
+      if (!current()) return
+      const payload = await receipt(connection, approval, 'sending')
+      if (!payload) return
+      claimed = true
+      if (!current()) throw new Error('Target changed')
+      const marker = '<!-- fixly-report-' + randomUUID() + ' -->'
+      const brief = continuation(connection.origin, projectId, cardId, payload.prompt, payload.instruction, marker)
+      const subject = 'Fixly ' + projectId + '-' + cardId + ' approval ' + approval.id
+      if (original) {
+        run.marker = marker
+        run.botStatus = 'pending'
+        run.state = 'starting'
+        await this.saveRuns()
+        await handOff(cli, sender, original.lead, subject, brief, async () => {
+          if (!current()) throw new Error('Target changed')
+        }, chat)
+        run.botStatus = 'claimed'
+        run.claimant = this.connection.login ?? run.claimant
+      } else {
+        const sent = await cli(['orchestration', 'send', '--environment', environment, '--to', run.terminalId!,
+          '--type', 'handoff', '--subject', subject, '--body', brief], 60_000)
+        if (!isRecord(sent) || typeof sent.messageId !== 'string') throw new Error('No receipt')
+      }
+      delivered = true
+      run.state = 'working'
+      run.startedAt = Date.now()
+      await this.saveRuns()
+      void this.notify('Fixly：已將核准內容送至原對話', cardName(run))
+    } catch {
+      if (claimed && !delivered && original) {
+        run.botStatus = 'unknown'
+        run.state = 'waiting'
+        await this.saveRuns()
+      }
+      void this.notify('Fixly：請確認原對話與核准狀態', cardName(run))
+    } finally {
+      this.starting.delete(key)
+      if (claimed) await receipt(connection, approval, delivered ? 'sent' : 'unknown')
+    }
   }
 
   private failed(error: unknown): void {
@@ -973,7 +1078,7 @@ class FixlyWorker {
     }
   }
 
-  private async startBot(connection: Connection, target: Mapping, projectId: number, card: CardSummary, route: BotRoute, finish: Finish, manual?: ManualCard) {
+  private async startBot(connection: Connection, target: Mapping, projectId: number, card: CardSummary, route: BotRoute, finish: Finish, prompt: string, manual?: ManualCard) {
     const fail = (message: string, retry = false) => ({ ok: false, message, retry })
     const host = hostOf(target.hostId)
     const environment = host.startsWith(RUNTIME) ? host.slice(RUNTIME.length) : null
@@ -1056,9 +1161,10 @@ class FixlyWorker {
         agent: 'Bot · ' + lead.name, choice: route.mode === 'team' ? '+' + route.members.length : '',
         workspaceId, isolation, terminalId: null, startedAt: Date.now(), state: 'starting',
         ...(environment ? { remote: { environmentId: environment } } : {}),
+        checkout: { path: destination.path, branch: destination.branch },
         botStatus: 'pending', ...(finish === 'comment' ? { marker } : {})
       }
-      const brief = botBrief(route, destination, connection.origin, projectId, card.id, finish, isolation, marker)
+      const brief = botBrief(route, destination, connection.origin, projectId, card.id, finish, isolation, marker, prompt)
       const label = project.name.replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 48)
       const subject = `Fixly ${projectId}-${card.id} · ${suffix} · ${label}`
       run.chat = { lead: lead.id, subject }
@@ -1188,10 +1294,13 @@ class FixlyWorker {
       }
       // Recognise this card's agent launch, which may come after setup runs.
       const settings = copySettings(this.settingsFor(fixlyProject))
+      const latest = (await listProjects(connection)).projects.find(p => p.id === fixlyProject)
+      if (!latest || this.mapping[String(fixlyProject)] !== target || this.token !== connection.token) return fail('專案設定已變更，請重新整理。')
+      const prompt = latest.aiPrompt ?? ''
       if (manual && !settings.bot) return fail('請先選擇 Bot。')
       if (settings.bot) {
         if (this.activeCount() > this.config.maxAgents) return fail('已達同時處理上限，請稍後再試。', true)
-        return await this.startBot(connection, target, fixlyProject, summary, settings.bot, settings.finish, manual)
+        return await this.startBot(connection, target, fixlyProject, summary, settings.bot, settings.finish, prompt, manual)
       }
       const launch: Launch = {
         settings,
@@ -1202,15 +1311,15 @@ class FixlyWorker {
       }
       this.launches.set(key, launch)
       const started = hostOf(target.hostId).startsWith(RUNTIME)
-        ? await this.launchRemote(target, fixlyProject, card, connection.origin, settings)
+        ? await this.launchRemote(target, fixlyProject, card, connection.origin, settings, prompt)
         : target.kind === 'folder'
-          ? await this.launchInFolder(target, launch, agentPrompt(connection.origin, fixlyProject, card, settings.finish, 'folder'))
+          ? await this.launchInFolder(target, launch, agentPrompt(connection.origin, fixlyProject, card, settings.finish, 'folder', prompt))
           : await this.orca.host.call('workspace.create', {
               projectId: target.orcaProjectId,
               ...(target.hostId ? { hostId: target.hostId } : {}),
               name: workspaceName(fixlyProject, card),
               agent: settings.agent,
-              prompt: agentPrompt(connection.origin, fixlyProject, card, settings.finish, 'worktree')
+              prompt: agentPrompt(connection.origin, fixlyProject, card, settings.finish, 'worktree', prompt)
             })
       if ('refused' in started) {
         this.launches.delete(key)
@@ -1271,7 +1380,8 @@ class FixlyWorker {
     projectId: number,
     cardId: number,
     origin: string,
-    settings: ProjectSettings
+    settings: ProjectSettings,
+    rules: string
   ): Promise<{ workspaceId: string; terminalId: string; environmentId: string } | { refused: string; busy?: boolean }> {
     const cli = this.config.remoteProjects ? orcaCli() : null
     if (!cli) return { refused: '找不到 Orca CLI，無法使用遠端 Orca 的專案。' }
@@ -1284,13 +1394,13 @@ class FixlyWorker {
       if (!workspaceId) return { refused: '找不到這個資料夾專案的工作區。' }
       const busy = Object.values(this.runs).find((run) => run.workspaceId === workspaceId && run.state !== 'done')
       if (busy) return { refused: `這個資料夾已有 agent 在處理${cardName(busy)}，完成後再交給下一張。`, busy: true }
-      const prompt = agentPrompt(origin, projectId, cardId, settings.finish, 'folder')
+      const prompt = agentPrompt(origin, projectId, cardId, settings.finish, 'folder', rules)
       const command = remoteAgentCommand(settings.agent, prompt, settings.permissions, choiceOf(settings))
       const terminalId = await startRemoteTerminal(cli, environmentId, workspaceId, title, command)
       return { workspaceId, terminalId, environmentId }
     }
     const worktree = await createRemoteWorktree(cli, environmentId, target.orcaProjectId, workspaceName(projectId, cardId))
-    const prompt = agentPrompt(origin, projectId, cardId, settings.finish, 'worktree')
+    const prompt = agentPrompt(origin, projectId, cardId, settings.finish, 'worktree', rules)
     try {
       const command = remoteAgentCommand(settings.agent, prompt, settings.permissions, choiceOf(settings))
       const terminalId = await startRemoteTerminal(cli, environmentId, worktree.id, title, command)

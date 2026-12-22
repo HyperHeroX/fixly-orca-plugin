@@ -68,7 +68,7 @@ let lastRequestId = 0
 
 const META = {
   'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.20.0' },
+  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.21.0' },
   'io.modelcontextprotocol/clientCapabilities': {}
 }
 
@@ -228,6 +228,7 @@ export interface FixlyList {
 }
 
 export interface FixlyProject {
+  aiPrompt?: string
   id: number
   name: string
   /** The account's role in the project, when Fixly gives one; null otherwise. */
@@ -285,7 +286,7 @@ export function parseProjects(value: unknown): ProjectsAnswer {
         })
       : []
     const role = plainText(item.role, 40)
-    projects.push({ id: projectId, name: plainText(item.name, 80) || `專案 ${projectId}`, role: role || null, lists })
+    projects.push({ id: projectId, ...(typeof item.ai_prompt === 'string' && item.ai_prompt ? { aiPrompt: item.ai_prompt } : {}), name: plainText(item.name, 80) || `專案 ${projectId}`, role: role || null, lists })
   }
   return { login: plainText(value.agent, 320), projects }
 }
@@ -390,7 +391,18 @@ export interface Activity {
   cardTitle: string
 }
 
+export type Approval = { id: string; projectId: number; cardId: number }
+
+export async function receipt(connection: Connection, approval: Approval, status: 'sending' | 'sent' | 'unknown') {
+  const name = 'fixly.ai.approval'
+  const result = await rpc(connection, 'events/receipt', name, { name, ...approval, status })
+  const payload = isRecord(result) && isRecord(result.delivery) ? result.delivery : null
+  return payload && typeof payload.prompt === 'string' && typeof payload.instruction === 'string'
+    ? { prompt: payload.prompt, instruction: payload.instruction } : null
+}
+
 export interface EventPage {
+  approvals?: Approval[]
   cursor: string
   events: Activity[]
   hasMore: boolean
@@ -411,7 +423,13 @@ export function parseEventPage(value: unknown): EventPage {
     events.push({ ...(typeof data.actor === 'string' && data.actor ? { actor: data.actor } : {}), kind: data.kind as ActivityKind, projectId, cardId, cardKey: cardKey(data.card_key), cardTitle: plainText(data.card_title, 120) })
   }
   const next = typeof value.nextPollMs === 'number' && Number.isFinite(value.nextPollMs) ? value.nextPollMs : null
-  return { cursor: value.cursor, events, hasMore: value.hasMore === true, nextPollMs: next }
+  const approvals: Approval[] = []
+  if (Array.isArray(value.approvals)) for (const item of value.approvals) {
+    if (!isRecord(item) || typeof item.id !== 'string' || !/^[1-9]\d{0,18}$/.test(item.id)) continue
+    const projectId = id(item.projectId), cardId = id(item.cardId)
+    if (projectId && cardId) approvals.push({ id: item.id, projectId, cardId })
+  }
+  return { cursor: value.cursor, events, ...(approvals.length ? { approvals } : {}), hasMore: value.hasMore === true, nextPollMs: next }
 }
 
 /**
@@ -420,6 +438,6 @@ export function parseEventPage(value: unknown): EventPage {
  * position and no events, so nothing that happened before is replayed.
  */
 export async function pollEvents(connection: Connection, cursor: string | null): Promise<EventPage> {
-  const result = await rpc(connection, 'events/poll', EVENT_NAME, { name: EVENT_NAME, arguments: {}, cursor })
+  const result = await rpc(connection, 'events/poll', EVENT_NAME, { name: EVENT_NAME, arguments: {}, cursor, fixlyApprovals: true })
   return parseEventPage(result)
 }

@@ -29,6 +29,8 @@ interface Request {
 }
 
 interface FakeFixly {
+  approvals?: { id: string; projectId: number; cardId: number }[]
+  received?: string[]
   report?: string
   projects: unknown[]
   cards: Record<number, unknown[]>
@@ -78,9 +80,16 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
     fake.seen.push({ url: String(input), auth: headers.authorization, purpose: headers['x-fixly-purpose'], method: body.method, name: body.params?.name })
     if (String(input) !== `${origin}/mcp`) throw new TypeError('fetch failed')
     if (fake.refuse || headers.authorization !== `Bearer ${TOKEN}`) return new Response('{}', { status: 401 })
+    if (body.method === 'events/receipt') {
+      const { id, status } = body.params
+      const prev = fake.received ??= []
+      const canSend = status === 'sending' && !prev.includes('sending') && fake.approvals?.some(a => a.id === id)
+      prev.push(status)
+      return sse(body.id, canSend ? { delivery: { prompt: 'Review API changes', instruction: 'Open PR to DEV only' } } : {})
+    }
     if (body.method === 'events/poll') {
       const events = body.params.cursor === null ? [] : fake.events.splice(0)
-      return sse(body.id, { cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
+      return sse(body.id, { approvals: body.params.fixlyApprovals ? fake.approvals : undefined, cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
     }
     if (body.params.name === 'release_card') {
       const { project_id, card_id } = body.params.arguments
@@ -1437,6 +1446,9 @@ function pairedBotCli() {
   main.useOrcaCli(async args => {
     const [noun, verb] = args
     const option = (name: string) => args[args.indexOf(name) + 1]
+    if (noun === 'bot' && verb === 'chats') return {
+      chats: sent.filter(a => a.includes('new')).map(a => ({ id: peer, title: "your owner's agent: " + a[a.indexOf('--subject') + 1] }))
+    }
     if (noun === 'bot') return { bots: [{ id: lead, name: 'Lead', paused: false }, { id: peer, name: 'Peer', paused: false }] }
     if (noun === 'repo' && verb === 'show') {
       assert.equal(option('--environment'), ENV)
@@ -1607,4 +1619,47 @@ test('interrupted remote team can retry in progress, with distinct checkout and 
   assert.ok(retry.ok)
   assert.notEqual(retry.state.runs[0].workspaceId, run.workspaceId)
   assert.equal(cli.sent.length, 2)
+})
+
+test('a server approval wakes the exact original remote-project bot chat once after restart, never from a comment', async () => {
+  const fake = fakeFixly()
+  const cli = pairedBotCli()
+  const mock = connected()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'runtime:' + ENV + '|repo-shop' })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single, autoStart: false, finish: 'comment' } })
+  Object.assign(fake.projects[0] as object, { ai_prompt: 'Run DEV integration checks' })
+  Object.assign(fake.projects[1] as object, { ai_prompt: 'PRIVATE OTHER PROJECT' })
+  assert.ok((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok)
+  const body = (i: number) => cli.sent[i][cli.sent[i].indexOf('--body') + 1]
+  const marker = (i: number) => body(i).match(/<!-- fixly-report-[a-f0-9-]+ -->/)?.[0]
+  assert.ok(body(0).includes('Run DEV integration checks') && !body(0).includes('PRIVATE OTHER PROJECT'))
+  const event = (kind: string) => ({ data: { kind, project_id: 1, card_id: '4', actor: 'agent@example.com' } })
+  fake.report = marker(0)
+  fake.events.push(event('card_claimed'),event('comment_added'),event('comment_added'))
+  assert.equal((await worker.request('fixly.refresh')).state.runs[0].botStatus, 'reported')
+  assert.equal(cli.sent.length, 1)
+  await worker.deactivate()
+  fake.approvals = [{ id: '7', projectId: 1, cardId: 4 }]
+  cli.control.wrongBranch = true
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.refresh')
+  assert.equal(cli.sent.length, 1)
+  assert.equal(fake.received?.length ?? 0, 0)
+  cli.control.wrongBranch = false
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.refresh')
+  assert.equal(cli.sent.length, 2)
+  assert.equal(cli.sent[1][cli.sent[1].indexOf('--chat') + 1], peer)
+  assert.ok(cli.sent[1].includes('bot:' + lead))
+  assert.ok(body(1).includes('Review API changes') && body(1).includes('Open PR to DEV only'))
+  assert.ok(marker(1) && marker(1) !== marker(0))
+  assert.deepEqual(fake.received?.slice(0,2), ['sending', 'sent'])
+  fake.approvals = []
+  fake.events.push(event('comment_added'))
+  assert.equal((await worker.request('fixly.refresh')).state.runs[0].botStatus, 'claimed')
+  fake.report = marker(1)
+  fake.events.push(event('comment_added'))
+  assert.equal((await worker.request('fixly.refresh')).state.runs[0].botStatus, 'reported')
+  assert.equal(cli.remote.of('worktree', 'create').length, 1)
 })
