@@ -17,7 +17,7 @@
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
 import { botBrief, gitBotTarget, handOff, listBots, type BotTarget } from './bots.ts'
-import { DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
+import { canAssign, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import {
   FixlyError,
   callTool,
@@ -1087,7 +1087,7 @@ class FixlyWorker {
       if (this.stopped || connection.origin !== this.config.origin || connection.token !== this.token ||
           this.mapping[String(fixlyProject)] !== target) return fail('請先完成 Fixly 連線設定。')
       this.cards.set(fixlyProject, board)
-      const summary = board.waiting.find((item) => item.id === card)
+      const summary = board.open.find((item) => item.id === card && canAssign(item))
       if (!summary) {
         this.publish()
         return fail('這張卡片已被認領、已結案或不存在。')
@@ -1382,7 +1382,7 @@ class FixlyWorker {
     await this.settle()
     const project = positiveId(projectId)
     if (project === null || !this.mapping[String(project)]) return this.outcome(false, '請先在「專案」分頁為這個 Fixly 專案選擇 Orca 專案。')
-    const cards = (this.cards.get(project)?.waiting ?? []).filter((card) => !this.activeRun(project, card.id))
+    const cards = (this.cards.get(project)?.open ?? []).filter(card => canAssign(card) && !this.activeRun(project, card.id))
     const added = this.enqueue(cards.map((card) => ({ projectId: project, cardId: card.id })))
     await this.saveQueue()
     await this.drainQueue()
@@ -1591,10 +1591,10 @@ class FixlyWorker {
 
   // ---- Output --------------------------------------------------------------
 
-  private waitingCount(): number {
+  private openCount(): number {
     let total = 0
     for (const [projectId, cards] of this.cards) {
-      total += cards.waiting.filter((card) => !this.activeRun(projectId, card.id)).length
+      if (this.mapping[String(projectId)]) total += cards.open.length
     }
     return total
   }
@@ -1607,7 +1607,7 @@ class FixlyWorker {
   private summary(): string {
     if (this.connection.state === 'error') return `Fixly：${this.connection.message ?? '連線失敗'}`
     if (this.connection.state === 'unconfigured') return `Fixly：${this.connection.message ?? '尚未設定'}`
-    return `Fixly：${this.waitingCount()} 張卡片等待處理`
+    return `Fixly：${this.openCount()} 張開啟的卡片`
   }
 
   state(): PanelState {
@@ -1630,14 +1630,10 @@ class FixlyWorker {
       orcaProjectKey: key,
       orcaProjectLabel: mapped ? (orcaProject?.label ?? `${mapped.orcaProjectId}（${hostLabel(mapped.hostId)}）`) : null,
       orcaProjectMissing: Boolean(mapped && !orcaProject),
-      assigned: (this.cards.get(project.id)?.assigned ?? [])
-        .filter(card => !this.activeRun(project.id, card.id))
-        .map(card => boardCard(project, card)),
-      cards: (this.cards.get(project.id)?.waiting ?? [])
-        .filter((card) => !this.activeRun(project.id, card.id))
-        .slice(0, 100)
+      cards: (this.cards.get(project.id)?.open ?? [])
         .map((card) => ({
           ...card,
+          dispatched: this.activeRun(project.id, card.id),
           url: origin ? cardUrl(origin, project.id, card.id) : '',
           queued: this.queue.some((item) => item.projectId === project.id && item.cardId === card.id)
         }))
@@ -1649,16 +1645,14 @@ class FixlyWorker {
     const runs: RunView[] = Object.values(this.runs)
       .sort((a, b) => b.startedAt - a.startedAt)
       .map((run) => {
-        // The waiting list holds unclaimed cards, so a card still in it has
-        // not been claimed yet: the agent is starting, asking, or cannot reach Fixly.
-        const waiting = this.cards.get(run.projectId)?.waiting
-        const listed = waiting?.find((card) => card.id === run.cardId)
+        const board = this.cards.get(run.projectId)
+        const listed = board?.open.find(card => card.id === run.cardId) ?? board?.progress.find(card => card.id === run.cardId)
         return {
         projectId: run.projectId,
         cardId: run.cardId,
         key: run.key ?? listed?.key ?? null,
         ...(run.botStatus ? { botStatus: run.botStatus } : {}),
-        claimed: run.botStatus ? Boolean(run.claimant) : waiting ? !listed : null,
+        claimed: listed ? Boolean(listed.assignee) : run.botStatus ? Boolean(run.claimant) : board ? true : null,
         blocked: Boolean(run.blocked),
         title: run.title,
         workspaceId: run.workspaceId,
@@ -1703,8 +1697,8 @@ class FixlyWorker {
   }
 
   private async updateStatusBar(): Promise<void> {
-    const waiting = this.waitingCount()
-    const needsPerson = [...this.cards.values()].some(board => board.progress.some(card => card.blockedReason)) ||
+    const waiting = this.openCount()
+    const needsPerson = [...this.cards.values()].some(board => board.open.some(c => c.blockedReason) || board.progress.some(c => c.blockedReason)) ||
       Object.values(this.runs).some(run => run.state === 'blocked' || run.state === 'waiting' || run.blocked)
     const state = this.connection.state
     const tone =

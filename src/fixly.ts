@@ -68,7 +68,7 @@ let lastRequestId = 0
 
 const META = {
   'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.17.1' },
+  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.17.2' },
   'io.modelcontextprotocol/clientCapabilities': {}
 }
 
@@ -319,8 +319,7 @@ export function listProjects(connection: Connection): Promise<ProjectsAnswer> {
 }
 
 export interface BoardCards {
-  waiting: CardSummary[]
-  assigned: CardSummary[]
+  open: CardSummary[]
   progress: CardSummary[]
 }
 
@@ -346,13 +345,13 @@ export async function listBoardCards(connection: Connection, project: FixlyProje
       }
     }
   }
-  const board: BoardCards = { waiting: [], assigned: [], progress: [] }
+  const board: BoardCards = { open: [], progress: [] }
   for (const card of cards) {
     const stage = card.listId === null ? null : stages.get(card.listId)
     if (stage === 'done') continue
-    if (stage === 'doing' || card.blockedReason) board.progress.push(card)
-    else if (card.assignee) board.assigned.push(card)
-    else board.waiting.push(card)
+    // Assignment and blockers are badges. Only moving a card changes its tab.
+    if (stage === 'doing') board.progress.push(card)
+    else board.open.push(card)
   }
   return board
 }

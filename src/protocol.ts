@@ -24,8 +24,16 @@ export interface QueueCard {
   comments: number
   attachments: number
   url: string
+  assignee?: string | null
+  blockedReason?: string | null
+  dispatched?: boolean
   /** Waiting for a free agent slot, to be started automatically. */
   queued: boolean
+}
+
+/** Eligibility is independent of the card's board position. */
+export function canAssign(card: Pick<QueueCard, 'assignee' | 'blockedReason' | 'dispatched'> & { queued?: boolean }): boolean {
+  return !card.assignee && !card.blockedReason && !card.dispatched && !card.queued
 }
 
 export type AgentName = 'claude' | 'codex'
@@ -85,8 +93,6 @@ export interface QueueProject {
   /** Mapped, but Orca no longer lists that project (removed, hidden or its host is not connected). */
   orcaProjectMissing: boolean
   cards: QueueCard[]
-  /** Assigned in an open list. Only the unassigned queue may be dispatched. */
-  assigned?: BoardProgress[]
 }
 
 /** `worktree`: a new branch and worktree in a Git project; `folder`: the agent works in a folder project as is. */

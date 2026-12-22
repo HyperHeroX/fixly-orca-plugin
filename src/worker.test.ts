@@ -268,7 +268,7 @@ test('never sends a stored token to another address', async () => {
   assert.deepEqual(worker.refusals, [])
 })
 
-test('lists only waiting cards of projects mapped to an Orca project', async () => {
+test('lists open cards only for projects mapped to an Orca project', async () => {
   const fake = fakeFixly()
   worker = await mountWorker(main, { host: connected() })
   const state = await worker.request('fixly.state')
@@ -291,6 +291,7 @@ test('keeps work from Fixly in progress without creating local runs or dispatchi
   ] }]
   const open = { ...card(4, 'Open'), list_id: 1 }
   fake.cards[1] = [
+    { ...card(3, 'Blocked in open'), list_id: 1, blocked_reason: 'Need input' },
     open, { ...card(5, 'Awaiting'), list_id: 2, blocked_reason: 'Need details', assignee: 'a@test.invalid' },
     { ...card(6, 'Renamed list'), list_id: 2 }, { ...card(7, 'Claimed'), list_id: 1, assignee: 'b@test.invalid' },
     { ...card(8, 'Done'), list_id: 3, assignee: 'a@test.invalid' }
@@ -298,16 +299,23 @@ test('keeps work from Fixly in progress without creating local runs or dispatchi
   const mock = connected()
   worker = await mountWorker(main, { host: mock })
   const initial = await worker.request('fixly.state')
-  assert.deepEqual(initial.projects[0].cards.map(c => c.id), [4])
+  assert.deepEqual(initial.projects[0].cards.map(c => c.id), [3, 4, 7])
   assert.deepEqual(initial.progress?.map(c => c.cardId), [5, 6])
-  assert.deepEqual(initial.projects[0].assigned?.map(c => c.cardId), [7])
+  assert.equal(initial.projects[0].cards[2].assignee, 'b@test.invalid')
+  assert.equal(initial.projects[0].cards[0].blockedReason, 'Need input')
   assert.equal(initial.progress?.[0].blockedReason, 'Need details')
   assert.equal(initial.progress?.[0].key, '#4')
   assert.equal(initial.runs.length, 0)
-  assert.equal((await worker.request('fixly.start', { projectId: 1, cardId: 5 })).ok, false)
+  for (const cardId of [3, 5, 6, 7, 8]) {
+    assert.equal((await worker.request('fixly.start', { projectId: 1, cardId })).ok, false)
+  }
   assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+  await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal(paramsOf(mock, 'workspace.create').length, 1)
   fake.cards[1] = [open]
-  assert.deepEqual((await worker.request('fixly.refresh')).state.progress, [])
+  const next = (await worker.request('fixly.refresh')).state
+  assert.deepEqual(next.progress, [])
+  assert.equal(next.projects[0].cards[0].dispatched, true)
 })
 
 test('hands a card to the agent without putting reporter text in the prompt', async () => {
@@ -337,7 +345,9 @@ test('hands a card to the agent without putting reporter text in the prompt', as
   assert.equal(started.state.runs[0].state, 'starting')
   assert.equal(started.state.runs[0].key, '#3')
   assert.equal(started.state.runs[0].claimed, false)
-  assert.deepEqual(started.state.projects[0].cards, [])
+  // Dispatch is local. Keep the card in Open until the board moves it.
+  assert.deepEqual(started.state.projects[0].cards.map(c => [c.id, c.dispatched]), [[4, true]])
+  assert.deepEqual(started.state.progress, [])
 
   const again = await worker.request('fixly.start', { projectId: 1, cardId: 4 })
   assert.equal(again.ok, false)
@@ -1259,7 +1269,8 @@ test('hands new cards to one team lead, tracks claims and waits for a verified r
   fake.events.push(event('card_created', 11), event('card_created', 11), event('card_created', 12))
   const sent = (await worker.request('fixly.refresh')).state
   assert.equal(sent.runs[0].botStatus, 'sent')
-  assert.equal(sent.projects[0].cards[0].queued, true)
+  assert.equal(sent.projects[0].cards[0].dispatched, true)
+  assert.equal(sent.projects[0].cards[1].queued, true)
   assert.equal(cli.sends().length, 1)
   const args = cli.sends()[0]
   assert.equal(args[args.indexOf('--from') + 1], 'term_identity:ws-1')

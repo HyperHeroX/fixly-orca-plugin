@@ -52,6 +52,8 @@ test('lists waiting cards and hands one to the agent on a press', async () => {
   await view.press({ role: 'button', text: '交給 agent' })
   assert.deepEqual(asked, [{ projectId: 1, cardId: 4 }])
   assert.equal(view.valueOf({ label: 'Fixly' }), 'runs')
+  assert.ok(view.find({ label: '處理中（0）' }))
+  assert.ok(view.find({ text: '其他派送紀錄' }))
   // Started, but Fixly does not show the card as claimed yet.
   assert.ok(view.find({ text: '等待認領' }))
   assert.ok(view.find({ text: /agent 還沒在 Fixly 認領這張卡片/ }))
@@ -59,6 +61,30 @@ test('lists waiting cards and hands one to the agent on a press', async () => {
   assert.ok(view.find({ text: /已為卡片 #3 建立工作區/ }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('board lists count all six open cards and one blocked in progress, with only five assignable', async () => {
+  const current = sampleState()
+  const project = current.projects[0]
+  const original = project.cards[0]
+  project.cards = [2, 3, 5, 6, 7, 8].map(id => ({
+    ...original, id, key: '#' + id, title: 'Issue ' + id, assignee: id === 2 ? 'alice' : null
+  }))
+  current.progress = [{ projectId: 1, cardId: 4, key: '#4', title: 'Blocked issue', projectName: project.name,
+    listName: '處理中', assignee: 'alice', blockedReason: 'Need details', url: ORIGIN + '/projects/1/bugs/4' }]
+  view = await mount(panel, { host: mockHost({ requests: { 'fixly.state': () => current } }) })
+  assert.ok(view.find({ label: '開啟（6）' }))
+  assert.ok(view.find({ label: '處理中（1）' }))
+  assert.ok(view.find({ text: 'Issue 2' }))
+  assert.ok(view.find({ text: '已指派' }))
+  assert.ok(view.find({ text: '全部交給 agent（5）' }))
+  assert.equal(view.findAll({ role: 'button', text: '交給 agent' }).length, 5)
+  await view.select({ label: 'Fixly' }, 'runs')
+  assert.equal(view.find({ text: 'Issue 2' }), null)
+  assert.ok(view.find({ text: '#4 · Blocked issue' }))
+  assert.ok(view.find({ text: '無法處理' }))
+  assert.ok(view.find({ text: '等待回應' }))
+  assert.deepEqual(view.errors, [])
 })
 
 test('board-only progress shows a waiting card with its reason and no workspace actions', async () => {
@@ -527,10 +553,10 @@ test('lists each Fixly project with its role, cards and own settings in the 專�
   // One collapsible per project; the first is open.
   const first = view.find({ type: 'Collapsible', label: 'Fixly Web' }) ?? view.findAll({ type: 'Collapsible' })[0]
   assert.equal(first?.props.title, 'Fixly Web')
-  assert.equal(first?.props.description, '開發者 · 1 張待處理 · fixly-web · Claude Code · 自動開工')
+  assert.equal(first?.props.description, '開發者 · 開啟 1 張 · fixly-web · Claude Code · 自動開工')
   const second = view.findAll({ type: 'Collapsible' })[1]
   assert.equal(second?.props.title, 'ShopWeb')
-  assert.equal(second?.props.description, 'PM · 1 張待處理 · ShopWeb（SSH · /srv/repos/ShopWeb） · Codex')
+  assert.equal(second?.props.description, 'PM · 開啟 1 張 · ShopWeb（SSH · /srv/repos/ShopWeb） · Codex')
   assert.equal(view.valueOf({ label: '處理卡片的 agent' }), 'claude')
   assert.equal(view.valueOf({ label: '新卡片自動交給 agent' }), true)
 

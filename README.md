@@ -8,7 +8,7 @@
 
 Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in to Fixly and create an account key under **My API keys** with MCP sharing enabled. Paste it once into **Settings → Plugin API key**. For each trusted Claude Code host, choose **Set up Fixly MCP → Verify and configure**. This stores a copy in that host’s user configuration. Existing read-only keys need an explicit upgrade in Fixly. Revoking a shared key disconnects both clients. Choose **English** at the top of the sidebar. Choose **繁中** to switch back. Orca remembers the panel language. Licensed under Apache-2.0.
 
-**In progress (v0.17.1).** The panel also shows in-progress and blocked cards from mapped Fixly boards, even when work started elsewhere. A blocked card shows the reason. A matching local assignment keeps its workspace actions on the same row. Reading the board does not launch an agent.
+**Board status (v0.17.2).** Open and In progress count cards by Fixly list stage, including cards assigned elsewhere. A blocked card stays in its list and shows the reason. Assign all counts only eligible cards. Dispatch history does not change either count.
 
 **Bot routing (v0.16).** In Projects, map a local Orca project and choose Assigned bot or Bot team with a lead. Select the lead and 1–8 distinct collaborators for a team. Configure Fixly MCP on the responsible bot and enable automatic assignment when ready. Bots use their own permissions. The plugin lists local bots by ID, creates a temporary sender terminal in the target workspace and uses Orca CLI handoff to start a new chat on the selected bot. It closes only that sender. The lead asks members for read-only analysis and verification, checks their replies, makes the changes and reports on the card. This is coordinated through individual chats. No existing group room is required. Git cards are dispatched concurrently in separate worktrees. The plugin verifies the project ID and local checkout, then gives the bot its exact workspace, path and branch to check before claiming. Shared folders allow one writer. Choose 1–8 concurrent cards across projects (default 2). Tested with the Orca 1.4.317 CLI and simulated bot delivery.
 
@@ -51,9 +51,9 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 ### 專案分頁
 
-面板有「待處理」、「處理中」與「專案」三個分頁。「專案」列出這個權杖所屬帳號加入的 Fixly 專案（`list_projects` 回傳的專案），每個專案一個可展開的區塊，一次展開一個：
+面板有「開啟」、「處理中」與「專案」三個分頁。「專案」列出這個權杖所屬帳號加入的 Fixly 專案（`list_projects` 回傳的專案），每個專案一個可展開的區塊，一次展開一個：
 
-- **標題**：專案名稱；下方一行列出你在專案中的角色（Fixly 有提供時）、待處理卡片數、對應的 Orca 專案、agent，以及是否自動開工。
+- **標題**：專案名稱；下方一行列出你在專案中的角色（Fixly 有提供時）、開啟卡片數、對應的 Orca 專案、agent，以及是否自動開工。
 - **每個專案自己的設定**：
   - 處理它的 Orca 專案（「不處理」或這台電腦、SSH 主機上的 Orca 專案，標示主機與路徑）。
   - 處理卡片的 agent 可選 Claude Code、Codex、指定 Bot 或主控 Bot 群組協作。模型、思考能力與啟動權限選單只適用於 Claude Code 與 Codex。
@@ -90,7 +90,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 - **思考能力**：預設、低（low）、中（medium）、高（high）、很高（xhigh）、最高（max）。越高越仔細，但較慢、用量也較多。
 - **怎麼套用**：Claude Code 以 `--model` 與 `--effort` 啟動，Codex 以 `-m` 與 `-c model_reasoning_effort=` 啟動；本機、資料夾專案與 SSH 主機上的專案都一樣，選「沿用 Orca 的 agent 參數」時也會套用。只替換有選擇的項目：沒有指定模型時，保留 Orca agent 參數中原本的 `--model`。只影響外掛為卡片啟動的 agent。
 - **安全**：模型名稱會放進啟動指令，所以只接受英文字母、數字與 `. _ : / - [ ]`（最多 100 個字元），並以單引號包住；不符合的名稱不會使用。
-- 「處理中」同步已對應專案的看板，包含處理中和標記無法處理的未結案卡片。仍在待處理列表的已指派卡片單獨列在「待處理」下方，不會計入可派送數量。等待回應的卡片會顯示原因，其他電腦認領的卡片可以直接在 Fixly 開啟。相同卡片只計算一次，不會重複派送。本機派送的卡片還會標示啟動時的模型與思考能力（例如 `claude · opus · high`）。
+- 「開啟」與「處理中」依 Fixly 看板的列表階段計數。卡片仍在「開啟」時，即使有負責人也會列入。標記「無法處理」的卡片留在原列表，並顯示等待回應的原因。「全部交給 agent」只計算未指派、未受阻、未排隊且尚未派送的卡片。其他派送紀錄保留工作區操作，不計入看板數量。
 - SSH 主機上的 Claude Code 版本要支援 `--effort`；太舊的版本請先更新，或把思考能力設為預設。
 
 ### 分專案檢視
@@ -100,7 +100,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 - **跟隨目前工作區**（預設）：只顯示對應到目前所在 Orca 專案的 Fixly 專案；目前的工作區沒有對應時顯示全部。
 - **全部專案**，或指定某一個專案。
 
-「待處理」與「處理中」都依這個選擇篩選，選擇會記住。
+「開啟」與「處理中」都依這個選擇篩選，選擇會記住。
 
 ### SSH 主機上的專案（遠端 Orca）
 
