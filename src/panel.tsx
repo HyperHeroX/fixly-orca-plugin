@@ -49,9 +49,9 @@ import type {
 } from './protocol.ts'
 
 const state = atom<PanelState | null>(null)
-/** The tab shown: `queue`, `runs` or `projects`. Before 0.7.0 `settings` was a tab too; it now falls back to `queue`. */
+/** The tab shown: `queue`, `runs`, `review` or `projects`. Before 0.7.0 `settings` was a tab too; it now falls back to `queue`. */
 const tab = atom('tab', 'queue', { persist: 'plugin' })
-const TABS = new Set(['queue', 'runs', 'projects'])
+const TABS = new Set(['queue', 'runs', 'review', 'projects'])
 /** The connection and MCP settings are open in place of the tabs (the gear button); remembered like the tab. */
 const settingsOpen = atom('settingsOpen', false, { persist: 'plugin' })
 /** The Fixly project open in the 專案 tab: 0 opens the first one, null none. */
@@ -511,7 +511,7 @@ function RunRow(run: RunView, board?: BoardProgress) {
   const unclaimed = !board && !run.blocked && run.claimed === false && run.state !== 'done'
   const botLabels = {
     sent: run.state === 'waiting' ? t('尚未認領，請檢查 Bot', 'Unclaimed · check bot') : t('已派送，等待認領', 'Sent · awaiting claim'), pending: t('派送中', 'Sending'),
-    claimed: t('卡片已認領', 'Card claimed'), reported: t('已回報，待審查', 'Reported · awaiting review'),
+    claimed: t('卡片已認領', 'Card claimed'), reported: t('已回報，待驗收', 'Reported · awaiting review'),
     stopped: t('處理已中止', 'Stopped'), unknown: t('派送待確認', 'Check delivery'), closed: t('已結案', 'Closed')
   }
   const label = (board ? board.blockedReason : run.blocked)
@@ -586,8 +586,24 @@ function shownWork(current: PanelState, ids: Set<number> | null) {
     runs.delete(key(card))
     return { card, run }
   })
+  const review = (current.review ?? []).filter(card => !ids || ids.has(card.projectId))
+  for (const card of review) runs.delete(key(card))
   // Local dispatches do not move a card. Keep their workspace actions outside the board count.
-  return { board, history: [...runs.values()] }
+  return { board, review, history: [...runs.values()] }
+}
+
+function ReviewTab(cards: BoardProgress[]) {
+  if (!cards.length) return <EmptyState icon="agent" title={t('目前沒有等待驗收的卡片', 'No cards awaiting acceptance')} />
+  return <Stack gap="sm">
+    {cards.map(card => <Box key={`review-${card.projectId}-${card.cardId}`} border radius="md" padding="sm">
+      <Stack gap="xs">
+        <Text weight="medium">{[cardNumber(card.key, card.cardId), card.title].filter(Boolean).join(' · ')}</Text>
+        <Text muted size="xs">{card.projectName}</Text>
+        <Text size="sm">{t('開卡人', 'Card creator')} · {card.reviewer}</Text>
+        <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(card.url)}>{t('在 Fixly 查看驗收留言', 'View submission in Fixly')}</Button>
+      </Stack>
+    </Box>)}
+  </Stack>
 }
 
 function RunsTab(work: ReturnType<typeof shownWork>) {
@@ -877,7 +893,7 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
         label={t('agent 完成後', 'When the agent finishes')}
         value={settings.finish}
         options={[
-          { value: 'comment', label: t('留言摘要，等人員結案', 'Post a summary and wait for human review') },
+          { value: 'comment', label: t('留言摘要，等開卡人驗收', 'Post a summary for the card creator to review') },
           { value: 'resolve', label: t('直接結案（resolve_card）', 'Close the card (resolve_card)') }
         ]}
         disabled={working}
@@ -1141,6 +1157,9 @@ export default function Panel() {
         </Tab>
         <Tab value="runs" label={t(`處理中（${work.board.length}）`, `In progress (${work.board.length})`)}>
           {RunsTab(work)}
+        </Tab>
+        <Tab value="review" label={t(`待驗收（${work.review.length}）`, `Review (${work.review.length})`)}>
+          {ReviewTab(work.review)}
         </Tab>
         <Tab value="projects" label={t('專案', 'Projects')}>
           {ProjectsTab(current)}

@@ -29,6 +29,7 @@ interface Request {
 }
 
 interface FakeFixly {
+  returns?: { id: string; projectId: number; cardId: number; marker: string }[]
   approvals?: { id: string; projectId: number; cardId: number }[]
   received?: string[]
   report?: string
@@ -83,13 +84,19 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
     if (body.method === 'events/receipt') {
       const { id, status } = body.params
       const prev = fake.received ??= []
+      if (body.params.name === 'fixly.review.return') {
+        const claimed = status === 'sending' && !prev.includes('sending') &&
+          fake.returns?.some(item => item.id === id && item.marker === body.params.marker)
+        prev.push(status)
+        return sse(body.id, claimed ? { delivery: { commentId: '692' } } : {})
+      }
       const canSend = status === 'sending' && !prev.includes('sending') && fake.approvals?.some(a => a.id === id)
       prev.push(status)
       return sse(body.id, canSend ? { delivery: { prompt: 'Review API changes', instruction: 'Open PR to DEV only' } } : {})
     }
     if (body.method === 'events/poll') {
       const events = body.params.cursor === null ? [] : fake.events.splice(0)
-      return sse(body.id, { approvals: body.params.fixlyApprovals ? fake.approvals : undefined, cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
+      return sse(body.id, { returns: body.params.fixlyReturns ? fake.returns : undefined, approvals: body.params.fixlyApprovals ? fake.approvals : undefined, cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
     }
     if (body.params.name === 'release_card') {
       const { project_id, card_id } = body.params.arguments
@@ -1661,5 +1668,39 @@ test('a server approval wakes the exact original remote-project bot chat once af
   fake.report = marker(1)
   fake.events.push(event('comment_added'))
   assert.equal((await worker.request('fixly.refresh')).state.runs[0].botStatus, 'reported')
+  assert.equal(cli.remote.of('worktree', 'create').length, 1)
+})
+
+test('a matched return resumes only the original bot chat and asks for all reply images', async () => {
+  const fake = fakeFixly()
+  const cli = pairedBotCli()
+  const mock = connected()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'runtime:' + ENV + '|repo-shop' })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single, autoStart: false, finish: 'comment' } })
+  assert.ok((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok)
+  const body = (i: number) => cli.sent[i][cli.sent[i].indexOf('--body') + 1]
+  const marker = body(0).match(/<!-- fixly-report-[a-f0-9-]+ -->/)![0]
+  const current = { ...card(4, 'Report'), assignee: 'agent@example.com' }
+  fake.cards[1] = [{ ...current, reviewer: 'client@example.com' }]
+  const first = (await worker.request('fixly.refresh')).state
+  assert.equal(first.review?.[0].reviewer, 'client@example.com')
+  assert.equal(first.progress?.length, 0)
+  assert.equal(first.runs[0].state, 'done')
+  assert.equal(cli.sent.length, 1)
+  await worker.deactivate()
+  fake.cards[1] = [current]
+  fake.returns = [{ id: '23', projectId: 1, cardId: 4, marker: '<!-- fixly-report-00000000-0000-4000-b000-000000000000 -->' }]
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.refresh')
+  assert.equal(cli.sent.length, 1)
+  fake.returns[0].marker = marker
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.refresh')
+  assert.equal(cli.sent.length, 2)
+  assert.equal(cli.sent[1][cli.sent[1].indexOf('--chat') + 1], peer)
+  assert.ok(body(1).includes('comment_id 692') && body(1).includes('get_attachment'))
+  assert.ok(!body(1).includes('核准範圍') && !body(1).includes(marker))
+  assert.deepEqual(fake.received, ['sending', 'sent'])
   assert.equal(cli.remote.of('worktree', 'create').length, 1)
 })

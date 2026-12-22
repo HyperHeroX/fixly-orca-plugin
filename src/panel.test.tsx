@@ -87,6 +87,19 @@ test('board lists count all six open cards and one blocked in progress, with onl
   assert.deepEqual(view.errors, [])
 })
 
+test('review tab lists the creator without dispatch or release actions', async () => {
+  const current = sampleState()
+  current.review = [{ projectId: 1, cardId: 4, key: '#2', title: 'Monthly report', projectName: 'Test',
+    reviewer: 'customer', listName: 'Doing', assignee: 'developer', blockedReason: null, url: ORIGIN + '/projects/1/bugs/4' }]
+  view = await mount(panel, { host: mockHost({ requests: { 'fixly.state': () => current } }) })
+  assert.ok(view.find({ label: '待驗收（1）' }))
+  await view.select({ label: 'Fixly' }, 'review')
+  assert.ok(view.find({ text: '#2 · Monthly report' }))
+  assert.ok(view.find({ text: /開卡人.*customer/ }))
+  assert.equal(view.find({ text: '解除指派' }), null)
+  assert.deepEqual(view.errors, [])
+})
+
 test('board-only progress shows a waiting card with its reason and no workspace actions', async () => {
   const current = twoProjects()
   const card = { projectId: 1, cardId: 5, key: '#4', title: 'Login', projectName: 'QA', listName: 'Doing',

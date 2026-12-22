@@ -68,7 +68,7 @@ let lastRequestId = 0
 
 const META = {
   'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.21.0' },
+  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.22.0' },
   'io.modelcontextprotocol/clientCapabilities': {}
 }
 
@@ -242,6 +242,7 @@ export interface ProjectsAnswer {
 }
 
 export interface CardSummary {
+  reviewer?: string | null
   listId: number | null
   assignee: string | null
   blockedReason: string | null
@@ -302,6 +303,7 @@ export function parseCards(value: unknown): CardSummary[] {
     cards.push({
       id: cardId,
       listId: id(item.list_id),
+      ...(plainText(item.reviewer, 320) ? { reviewer: plainText(item.reviewer, 320) } : {}),
       assignee: plainText(item.assignee, 320) || null,
       blockedReason: plainText(item.blocked_reason, 240) || null,
       key: cardKey(item.key),
@@ -322,9 +324,10 @@ export function listProjects(connection: Connection): Promise<ProjectsAnswer> {
 export interface BoardCards {
   open: CardSummary[]
   progress: CardSummary[]
+  review: CardSummary[]
 }
 
-/** Read one board snapshot for both tabs. Use list stages, independent of list names or locale. */
+/** Read one board snapshot for all activity tabs. Use list stages, independent of list names or locale. */
 export async function listBoardCards(connection: Connection, project: FixlyProject): Promise<BoardCards> {
   const fetchCards = async (listId?: number) => parseCards(await callTool(connection, 'list_cards', {
     project_id: project.id, unclaimed_only: false, include_resolved: false,
@@ -346,12 +349,12 @@ export async function listBoardCards(connection: Connection, project: FixlyProje
       }
     }
   }
-  const board: BoardCards = { open: [], progress: [] }
+  const board: BoardCards = { open: [], progress: [], review: [] }
   for (const card of cards) {
     const stage = card.listId === null ? null : stages.get(card.listId)
     if (stage === 'done') continue
-    // Assignment and blockers are badges. Only moving a card changes its tab.
-    if (stage === 'doing') board.progress.push(card)
+    if (card.reviewer) board.review.push(card)
+    else if (stage === 'doing') board.progress.push(card)
     else board.open.push(card)
   }
   return board
@@ -391,12 +394,16 @@ export interface Activity {
   cardTitle: string
 }
 
-export type Approval = { id: string; projectId: number; cardId: number }
+export type Approval = { id: string; projectId: number; cardId: number; marker?: string }
 
 export async function receipt(connection: Connection, approval: Approval, status: 'sending' | 'sent' | 'unknown') {
-  const name = 'fixly.ai.approval'
+  const name = approval.marker ? 'fixly.review.return' : 'fixly.ai.approval'
   const result = await rpc(connection, 'events/receipt', name, { name, ...approval, status })
   const payload = isRecord(result) && isRecord(result.delivery) ? result.delivery : null
+  if (approval.marker) {
+    return payload && typeof payload.commentId === 'string' && /^[1-9]\d{0,18}$/.test(payload.commentId)
+      ? { commentId: payload.commentId, prompt: '', instruction: '' } : null
+  }
   return payload && typeof payload.prompt === 'string' && typeof payload.instruction === 'string'
     ? { prompt: payload.prompt, instruction: payload.instruction } : null
 }
@@ -429,6 +436,13 @@ export function parseEventPage(value: unknown): EventPage {
     const projectId = id(item.projectId), cardId = id(item.cardId)
     if (projectId && cardId) approvals.push({ id: item.id, projectId, cardId })
   }
+  // A return is always bound to the exact prior report. Invalid entries must never become approvals.
+  if (Array.isArray(value.returns)) for (const item of value.returns) {
+    if (!isRecord(item) || typeof item.id !== 'string' || !/^[1-9]\d{0,18}$/.test(item.id) ||
+        typeof item.marker !== 'string' || !/^<!-- fixly-report-[0-9a-f-]{36} -->$/.test(item.marker)) continue
+    const projectId = id(item.projectId), cardId = id(item.cardId)
+    if (projectId && cardId) approvals.push({ id: item.id, projectId, cardId, marker: item.marker })
+  }
   return { cursor: value.cursor, events, ...(approvals.length ? { approvals } : {}), hasMore: value.hasMore === true, nextPollMs: next }
 }
 
@@ -438,6 +452,6 @@ export function parseEventPage(value: unknown): EventPage {
  * position and no events, so nothing that happened before is replayed.
  */
 export async function pollEvents(connection: Connection, cursor: string | null): Promise<EventPage> {
-  const result = await rpc(connection, 'events/poll', EVENT_NAME, { name: EVENT_NAME, arguments: {}, cursor, fixlyApprovals: true })
+  const result = await rpc(connection, 'events/poll', EVENT_NAME, { name: EVENT_NAME, arguments: {}, cursor, fixlyApprovals: true, fixlyReturns: true })
   return parseEventPage(result)
 }

@@ -45,7 +45,7 @@ import {
   type AgentChoice,
   type PermissionMode
 } from './launch.ts'
-import { agentPrompt, continuation, cardUrl, promptMarker, workspaceName, type Finish } from './prompt.ts'
+import { agentPrompt, continuation, returnedWork, cardUrl, promptMarker, workspaceName, type Finish } from './prompt.ts'
 import { applyChange, botId, choiceOf, copySettings, defaultProjectSettings, readAllSettings } from './project-settings.ts'
 import type {
   BotOption,
@@ -707,7 +707,7 @@ class FixlyWorker {
     this.publish()
   }
 
-  /** Only an explicit server approval may wake an existing assignment.
+  /** Only an explicit approval or a verified publisher return may wake the original assignment.
    * Claim its delivery after verifying the original destination, never on a comment. */
   private async continueApproved(connection: Connection, approval: Approval): Promise<void> {
     const { projectId, cardId } = approval
@@ -724,6 +724,7 @@ class FixlyWorker {
       other.remote?.environmentId === run.remote?.environmentId && other.state !== 'done')) return
     const route = this.settingsFor(projectId).bot
     const original = run.chat
+    if (approval.marker && (!original || run.marker !== approval.marker)) return
     if (run.claimant && !isMine(run.claimant, this.connection.login)) return
     if (original ? route?.lead !== original.lead || !['reported', 'claimed', 'stopped', 'unknown'].includes(run.botStatus ?? '')
       : route || run.botStatus || !run.terminalId?.startsWith('term_')) return
@@ -768,8 +769,10 @@ class FixlyWorker {
       claimed = true
       if (!current()) throw new Error('Target changed')
       const marker = '<!-- fixly-report-' + randomUUID() + ' -->'
-      const brief = continuation(connection.origin, projectId, cardId, payload.prompt, payload.instruction, marker)
-      const subject = 'Fixly ' + projectId + '-' + cardId + ' approval ' + approval.id
+      const brief = approval.marker
+        ? returnedWork(connection.origin, projectId, cardId, payload.commentId!, marker)
+        : continuation(connection.origin, projectId, cardId, payload.prompt, payload.instruction, marker)
+      const subject = 'Fixly ' + projectId + '-' + cardId + (approval.marker ? ' return ' : ' approval ') + approval.id
       if (original) {
         run.marker = marker
         run.botStatus = 'pending'
@@ -789,7 +792,7 @@ class FixlyWorker {
       run.state = 'working'
       run.startedAt = Date.now()
       await this.saveRuns()
-      void this.notify('Fixly：已將核准內容送至原對話', cardName(run))
+      void this.notify(approval.marker ? 'Fixly：已將退回通知送至原 Bot 對話' : 'Fixly：已將核准內容送至原對話', cardName(run))
     } catch {
       if (claimed && !delivered && original) {
         run.botStatus = 'unknown'
@@ -829,6 +832,16 @@ class FixlyWorker {
       next.set(project.id, await listBoardCards(connection, project))
     }
     this.cards = next
+    // Reconcile after a restart as well as on events. Review never consumes a work slot.
+    let finished = false
+    for (const [project, board] of next) for (const card of board.review) {
+      const run = this.runs[runKey(project, card.id)]
+      if (!run || run.state === 'done') continue
+      run.state = 'done'
+      if (run.botStatus) run.botStatus = 'reported'
+      finished = true
+    }
+    if (finished) await this.saveRuns()
     this.lastRefresh = Date.now()
     this.needsRefresh = false
     await this.loadOrcaProjects()
@@ -877,7 +890,7 @@ class FixlyWorker {
         if (typeof text === 'string' && text.includes(run.marker)) {
           run.botStatus = 'reported'
           run.state = 'done'
-          void this.notify('Fixly：Bot 已回報，等待審查', label)
+          void this.notify('Fixly：Bot 已回報，等待開卡人驗收', label)
         }
       } else if (['card_deleted', 'card_released', 'card_blocked'].includes(event.kind)) {
         run.botStatus = 'stopped'
@@ -1811,7 +1824,7 @@ class FixlyWorker {
   private async agentChanged(payload: PluginEvents['agent.status.changed']): Promise<void> {
     if (!payload.terminalId) return
     const run = Object.values(this.runs).find((item) => item.terminalId === payload.terminalId)
-    if (!run || run.state === payload.state) return
+    if (!run || run.state === payload.state || this.cards.get(run.projectId)?.review.some(card => card.id === run.cardId)) return
     run.state = payload.state
     await this.saveRuns()
     this.publish()
@@ -1871,6 +1884,9 @@ class FixlyWorker {
         }))
       }
     })
+    const review = this.projects.flatMap(project =>
+      this.mapping[String(project.id)] ? (this.cards.get(project.id)?.review ?? []).map(card => ({ ...boardCard(project, card), reviewer: card.reviewer })) : []
+    )
     const progress = this.projects.flatMap(project =>
       this.mapping[String(project.id)] ? (this.cards.get(project.id)?.progress ?? []).map(card => boardCard(project, card)) : []
     )
@@ -1898,7 +1914,7 @@ class FixlyWorker {
         }
       })
     return {
-      progress,
+      progress, review,
       bots: [...this.bots],
       lastPollAt: this.lastPollAt,
       pollMinutes: this.config.pollMinutes,

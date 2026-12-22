@@ -22,6 +22,14 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 需要 Orca 1.4.259 以上。Orca 的「任務供應商」頁目前不開放外掛加入（外掛規格的 `taskSources` 仍保留中，見 [stablyai/orca#26281](https://github.com/stablyai/orca/issues/26281)），所以以側邊欄面板呈現。
 
+## 待驗收與退回修改（v0.22.0）
+
+送審後，卡片出現在「待驗收」，不占處理名額。開卡人在 Fixly 的送審留言下方按「驗收通過」即可結案，或按「退回修改」填寫說明、貼上截圖。一般留言不啟動 Bot。
+
+外掛在輪詢時會核對原負責人、送審標記、Bot、專案及工作區。原 Bot 對話仍可用且有空位時，會接續修正。找不到原對話時不會另開對話，請負責人確認。退回通知保留 24 小時，先前單次部署核准不會延用。Bot 可用 Fixly MCP 讀取回覆的附件，沒有視覺能力的模型可要求圖片說明。
+
+**Review and returns.** Submissions wait in the Review tab without occupying a work slot. The card creator can accept the result or return it with screenshots. On a poll, only the original matching Bot chat can resume. Ordinary comments never trigger it. Returns expire after 24 hours and do not renew deployment permissions.
+
 ## 安裝與設定
 
 1. 在 Fixly 的「我的 API Key」建立外掛連線金鑰。預設勾選「與 MCP 共用」，代理依帳號的專案權限操作卡片。舊的唯讀金鑰可按「啟用 MCP 共用」。撤銷共用金鑰會中斷外掛和 MCP 連線。建議使用只加入要處理專案的帳號。
@@ -86,7 +94,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 7. 群組協作透過個別 Bot 對話進行。主控 Bot 認領後依專長分派唯讀分析與驗證，等回覆後自行核對、修正與回報。分工與唯讀規則由任務指示要求，實際可用工具與權限由 Orca 設定。請勿授予協作成員不必要的寫入權限。
    指派給遠端專案的 Bot 仍在本機執行，需要一個本機工作區作為寄件位置。外掛不在寄件終端機輸入指令。Bot 在本機使用 Fixly MCP，透過配對的 Orca 在指定遠端工作區讀寫、執行 Git 與測試。配對中斷、專案路徑改變或工作區核對失敗時停止派送。請先確認這個 Bot 有權操作目標環境。
 
-8. 「已派送」表示 Orca 回傳訊息編號。外掛依 Fixly 事件追蹤認領、受阻、解除認領與結案。留言待審模式透過認領者的留言事件及卡片內本次回報標記辨識完成。超過十分鐘仍未認領、派送結果不明或漏寫標記時，請檢查 Bot 對話與卡片。可按「開啟 Bot 對話」查看進度或回覆。外掛依原 Bot 和這次派送的唯一標題找出對話。舊紀錄或改名後無法對應的對話，請到 Orca 的 Bot 分頁查看。
+8. 「已派送」表示 Orca 回傳訊息編號。外掛依 Fixly 事件追蹤認領、受阻、解除認領與結案。留言待驗收模式透過認領者的留言事件及卡片內本次回報標記辨識完成。超過十分鐘仍未認領、派送結果不明或漏寫標記時，請檢查 Bot 對話與卡片。可按「開啟 Bot 對話」查看進度或回覆。外掛依原 Bot 和這次派送的唯一標題找出對話。舊紀錄或改名後無法對應的對話，請到 Orca 的 Bot 分頁查看。
 
 ### 接續自己認領的卡片
 
@@ -109,7 +117,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 - **思考能力**：預設、低（low）、中（medium）、高（high）、很高（xhigh）、最高（max）。越高越仔細，但較慢、用量也較多。
 - **怎麼套用**：Claude Code 以 `--model` 與 `--effort` 啟動，Codex 以 `-m` 與 `-c model_reasoning_effort=` 啟動；本機、資料夾專案與 SSH 主機上的專案都一樣，選「沿用 Orca 的 agent 參數」時也會套用。只替換有選擇的項目：沒有指定模型時，保留 Orca agent 參數中原本的 `--model`。只影響外掛為卡片啟動的 agent。
 - **安全**：模型名稱會放進啟動指令，所以只接受英文字母、數字與 `. _ : / - [ ]`（最多 100 個字元），並以單引號包住；不符合的名稱不會使用。
-- 「開啟」與「處理中」依 Fixly 看板的列表階段計數。卡片仍在「開啟」時，即使有負責人也會列入。標記「無法處理」的卡片留在原列表，並顯示等待回應的原因。「全部交給 agent」只計算未指派、未受阻、未排隊且尚未派送的卡片。其他派送紀錄保留工作區操作，不計入看板數量。
+- 「待驗收」依送審狀態計數，其餘卡片依列表階段分到「開啟」與「處理中」。卡片仍在「開啟」時，即使有負責人也會列入。標記「無法處理」的卡片留在原列表，並顯示等待回應的原因。「全部交給 agent」只計算未指派、未受阻、未排隊且尚未派送的卡片。其他派送紀錄保留工作區操作，不計入看板數量。
 - SSH 主機上的 Claude Code 版本要支援 `--effort`；太舊的版本請先更新，或把思考能力設為預設。
 
 ### 分專案檢視

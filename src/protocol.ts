@@ -77,6 +77,7 @@ export interface ProjectSettingsChange {
 
 /** On the Fixly board, including work started on another machine. Never an Orca launch. */
 export interface BoardProgress {
+  reviewer?: string | null
   projectId: number
   cardId: number
   key: string | null
@@ -183,6 +184,7 @@ export interface PanelState {
   remoteProjects: boolean
   projects: QueueProject[]
   orcaProjects: OrcaProjectOption[]
+  review?: BoardProgress[]
   progress?: BoardProgress[]
   runs: RunView[]
 }
