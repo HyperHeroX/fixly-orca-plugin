@@ -2,19 +2,27 @@
 // Fixly server behind globalThis.fetch.
 import { afterEach, assert, beforeEach, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { Outcome } from './protocol.ts'
-import { RemoteError } from './remote.ts'
+import { RemoteError, setupFixlyMcp } from './remote.ts'
 import * as main from './worker.ts'
 
 // Never reach the real Orca CLI from tests; remote tests install a stand-in.
-beforeEach(() => main.useOrcaCli(null))
+const mockLocal = {
+  check: async () => ({ status: 'ok' as const, detail: null }),
+  remove: async () => 'removed' as const,
+  setup: async () => ({ status: 'ok' as const, detail: null })
+}
+beforeEach(() => {
+  main.useOrcaCli(null)
+  main.useLocalMcp(mockLocal)
+})
 
 const ORIGIN = 'https://fixly.test'
 const TOKEN = `fixly_${'ab'.repeat(32)}`
-const AGENT_TOKEN = `fixly_${'cd'.repeat(32)}`
 const realFetch = globalThis.fetch
 
 interface Request {
   url: string
+  purpose: string | undefined
   auth: string | undefined
   method: string
   name: unknown
@@ -67,10 +75,9 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const headers = (init?.headers ?? {}) as Record<string, string>
     const body = JSON.parse(String(init?.body)) as { id: number; method: string; params: Record<string, any> }
-    fake.seen.push({ url: String(input), auth: headers.authorization, method: body.method, name: body.params?.name })
+    fake.seen.push({ url: String(input), auth: headers.authorization, purpose: headers['x-fixly-purpose'], method: body.method, name: body.params?.name })
     if (String(input) !== `${origin}/mcp`) throw new TypeError('fetch failed')
-    const expected = headers['x-fixly-purpose'] === 'agent' ? AGENT_TOKEN : TOKEN
-    if (fake.refuse || headers.authorization !== `Bearer ${expected}`) return new Response('{}', { status: 401 })
+    if (fake.refuse || headers.authorization !== `Bearer ${TOKEN}`) return new Response('{}', { status: 401 })
     if (body.method === 'events/poll') {
       const events = body.params.cursor === null ? [] : fake.events.splice(0)
       return sse(body.id, { cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
@@ -864,65 +871,58 @@ test('does not start new cards by itself when auto start is off, but queues them
   assert.deepEqual(paramsOf(mock, 'workspace.create').map((call) => call.name).sort(), ['fixly-1-4', 'fixly-1-9'])
 })
 
-test('sets up Fixly MCP on a host without the token reaching the screen or the script', async () => {
-  fakeFixly()
-  const calls: string[][] = []
-  let sent = false
-  main.useOrcaCli(async (args: string[]) => {
-    calls.push(args)
-    const [noun, verb] = args
-    if (noun === 'terminal' && verb === 'create') return { terminal: { handle: 'term_setup' } }
-    if (noun === 'terminal' && verb === 'read') {
-      return {
-        terminal: {
-          tail: sent
-            ? ['FIXLY-MCP-READY', 'FIXLY-MCP Added', 'FIXLY-MCP Status: ✓ Connected', `FIXLY-MCP URL: ${ORIGIN}/mcp`, 'FIXLY-MCP-END']
-            : ['FIXLY-MCP-READY']
-        }
-      }
-    }
-    if (noun === 'terminal' && verb === 'send') {
-      sent = true
-      return {}
-    }
-    if (noun === 'terminal' && verb === 'close') return {}
-    if (noun === 'environment' && verb === 'list') return { environments: [] }
-    throw new RemoteError(`unexpected ${args.join(' ')}`)
-  })
-  const mock = mockHost({
-    settings: { serverUrl: ORIGIN },
-    secrets: { [`token:${ORIGIN}`]: TOKEN },
-    results: {
-      'secrets.protection': { status: 'os-keyring' },
-      'project.list': { projects: [], truncated: false },
-      'workspace.list': {
-        workspaces: [{ id: 'identity:wt2:local:abc', kind: 'worktree', name: 'main', projectId: 'repo-1', path: 'E:/repo', branch: 'main', hostId: 'local' }],
-        truncated: false
-      },
-      'statusBar.update': { ok: true }
-    }
-  })
+test('local setup verifies the same key for agent access without sending it back to the panel', async () => {
+  const fake = fakeFixly()
+  const mock = connected()
+  let writes = 0
+  main.useLocalMcp({ ...mockLocal, async setup(url, token) {
+    assert.equal(url, ORIGIN + '/mcp')
+    assert.equal(token, TOKEN)
+    writes++
+    return mockLocal.setup()
+  } })
   worker = await mountWorker(main, { host: mock })
-  const denied = await worker.request('fixly.mcpSetup', { host: 'local', origin: ORIGIN, agentToken: TOKEN })
+  const target = { host: 'local', origin: ORIGIN }
+  assert.equal((await worker.request('fixly.mcpSetup', { ...target, origin: 'https://stale.test' })).ok, false)
+  fake.refuse = true
+  const denied = await worker.request('fixly.mcpSetup', target)
   assert.equal(denied.ok, false)
-  assert.ok(!calls.some(call => call[0] === 'terminal'))
-  const done = await worker.request('fixly.mcpSetup', { host: 'local', origin: ORIGIN, agentToken: AGENT_TOKEN })
+  assert.match(denied.message ?? '', /啟用 MCP 共用/)
+  assert.equal(writes, 0)
+  fake.refuse = false
+  const done = await worker.request('fixly.mcpSetup', target)
   assert.equal(done.ok, true)
+  assert.ok(fake.seen.some(r => r.purpose === 'agent' && r.auth === 'Bearer ' + TOKEN))
+  assert.equal(writes, 1)
+  assert.ok(!JSON.stringify(done).includes(TOKEN))
   assert.deepEqual(mock.data().storage[`mcpHosts:${ORIGIN}`], ['local'])
-  assert.equal(done.state.hosts.find((item) => item.key === 'local')?.status, 'ok')
-  const create = calls.find((call) => call[0] === 'terminal' && call[1] === 'create') as string[]
-  assert.equal(create[create.indexOf('--worktree') + 1], 'identity:wt2:local:abc')
-  const script = create[create.indexOf('--command') + 1]
-  assert.ok(script.includes('if IFS= read -rs FIXLY_MCP_TOKEN && [ -n "$FIXLY_MCP_TOKEN" ]; then claude mcp remove'))
-  assert.match(script, /claude mcp add --scope user --transport http fixly 'https:\/\/fixly\.test\/mcp'/)
-  assert.ok(!script.includes(TOKEN))
-  const send = calls.find((call) => call[0] === 'terminal' && call[1] === 'send') as string[]
-  assert.equal(send[send.indexOf('--text') + 1], AGENT_TOKEN)
-  assert.ok(!script.includes(AGENT_TOKEN))
-  assert.ok(!JSON.stringify(done).includes(AGENT_TOKEN))
   assert.deepEqual(mock.data().secrets, { [`token:${ORIGIN}`]: TOKEN })
-  assert.ok(calls.some((call) => call[0] === 'terminal' && call[1] === 'close'))
   assert.deepEqual(worker.refusals, [])
+})
+
+test('remote setup checks scope and sends the shared key only after the hidden read prompt', async () => {
+  let opened = 0
+  let sent = false
+  let closed = 0
+  const check = await setupFixlyMcp(async args => {
+    if (args[1] === 'create') {
+      assert.ok(!args.join(' ').includes(TOKEN))
+      opened++
+      assert.ok(args.join(' ').includes('claude mcp add-json'))
+      assert.ok(args.join(' ').includes('Scope: User config'))
+      return { terminal: { handle: 'remote' } }
+    }
+    if (args[1] === 'read') return { terminal: { tail: sent ? ['FIXLY-MCP Added', 'FIXLY-MCP Status: ✓ Connected', 'FIXLY-MCP URL: ' + ORIGIN + '/mcp', 'FIXLY-MCP-END']
+      : ['FIXLY-MCP-READY'] } }
+    if (args[1] === 'send') {
+      assert.equal(args[args.indexOf('--text') + 1], TOKEN)
+      sent = true
+    } else if (args[1] === 'close') closed++
+    return {}
+  }, 'remote', 'identity:wt2:local:abc', ORIGIN + '/mcp', TOKEN)
+  assert.equal(check.status, 'ok')
+  assert.equal(opened, 1)
+  assert.equal(closed, 1)
 })
 
 test('clearing credentials cleans local and remote entries and reports unreachable hosts without retaining credentials', async () => {
@@ -972,8 +972,8 @@ test('clearing credentials cleans local and remote entries and reports unreachab
   assert.equal(forgotten.state.server, null)
   assert.equal(forgotten.cleanup?.removed, 1)
   assert.equal(mock.data().storage[key], undefined)
-  assert.equal(created.length, 4)
-  assert.equal(closed.length, 4)
+  assert.equal(created.length, 2)
+  assert.equal(closed.length, 2)
   assert.equal(created.filter(args => args.includes(ENV)).length, 2)
   for (const args of created) {
     const script = args[args.indexOf('--command') + 1]
@@ -983,40 +983,25 @@ test('clearing credentials cleans local and remote entries and reports unreachab
   }
 })
 
-test('host removal works without a server or token, checks the exit marker and never sends credentials', async () => {
-  const calls: string[][] = []
-  let success = false
-  main.useOrcaCli(async (args: string[]) => {
-    calls.push(args)
-    if (args[0] === 'environment') return { environments: [] }
-    if (args[1] === 'create') return { terminal: { handle: 'term_remove' } }
-    if (args[1] === 'read') return { terminal: { tail: success ? ['FIXLY-MCP Removed', 'FIXLY-MCP-END'] : ['FIXLY-MCP-END'] } }
-    if (args[1] === 'close') return {}
-    throw new RemoteError('unexpected command')
-  })
-  const host = mockHost({
-    results: {
-      'secrets.protection': { status: 'os-keyring' },
-      'project.list': { projects: [], truncated: false },
-      'workspace.list': {
-        workspaces: [{ id: 'identity:wt2:local:abc', kind: 'worktree', name: 'main', projectId: 'repo-1', path: 'E:/repo', branch: 'main', hostId: 'local' }],
-        truncated: false
-      },
-      'statusBar.update': { ok: true }
-    }
-  })
+test('local removal is idempotent, works without credentials or a workspace and reports failures', async () => {
+  let result: 'removed' | 'absent' | 'other' | 'error' = 'error'
+  const host = mockHost({ results: { 'project.list': { projects: [], truncated: false } } })
+  main.useLocalMcp({ ...mockLocal, async remove() {
+    if (result === 'error') throw new RemoteError('設定逾時。')
+    return result
+  } })
   worker = await mountWorker(main, { host })
   assert.equal((await worker.request('fixly.mcpRemove', { host: 'runtime:unknown' })).ok, false)
-  assert.equal((await worker.request('fixly.mcpRemove', { host: 'local' })).ok, false)
-  success = true
-  const result = await worker.request('fixly.mcpRemove', { host: 'local' })
-  assert.equal(result.ok, true)
-  assert.equal(result.state.hosts.find((item) => item.key === 'local')?.status, 'missing')
-  const scripts = calls.filter(args => args[1] === 'create').map(args => args[args.indexOf('--command') + 1])
-  assert.equal(scripts.length, 2)
-  assert.ok(scripts.every(script => script.startsWith('claude mcp remove --scope user fixly ') && !script.includes('mcp add')))
-  assert.equal(calls.filter(args => args[1] === 'close').length, 2)
-  assert.equal(calls.some(args => args[1] === 'send'), false)
+  const remove = () => worker!.request('fixly.mcpRemove', { host: 'local' })
+  assert.equal((await remove()).ok, false)
+  result = 'other'
+  assert.equal((await remove()).ok, false)
+  result = 'removed'
+  assert.equal((await remove()).ok, true)
+  result = 'absent'
+  const again = await remove()
+  assert.equal(again.ok, true)
+  assert.equal(again.state.hosts.find(item => item.key === 'local')?.status, 'missing')
 })
 
 // ---- Per-project settings (0.7.0) ---------------------------------------------

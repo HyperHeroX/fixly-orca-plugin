@@ -181,7 +181,7 @@ export async function startRemoteTerminal(
 ): Promise<string> {
   const answer = await run(
     ['terminal', 'create', '--environment', environmentId, '--worktree', `id:${worktreeId}`, '--title', title, '--command', command],
-    60_000
+    15_000
   )
   const terminal = isRecord(answer) && isRecord(answer.terminal) ? answer.terminal : null
   const handle = safeText(terminal?.handle ?? (isRecord(answer) ? answer.handle : null), 200)
@@ -241,7 +241,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 async function screenLines(run: CliRun, environment: string[], handle: string): Promise<string[]> {
-  const answer = await run(['terminal', 'read', ...environment, '--terminal', handle, '--screen'], 20_000)
+  const answer = await run(['terminal', 'read', ...environment, '--terminal', handle, '--screen'], 6_000)
   const terminal = isRecord(answer) && isRecord(answer.terminal) ? answer.terminal : null
   return Array.isArray(terminal?.tail) ? terminal.tail.filter((line): line is string => typeof line === 'string') : []
 }
@@ -275,15 +275,16 @@ export async function runHostScript(
       // Type the secret only while the shell is blocked in `read -rs`: the ready
       // marker is the last line, with no prompt after it. Otherwise nothing is sent.
       let ready = false
-      for (let attempt = 0; attempt < 30 && !ready; attempt += 1) {
+      for (const deadline = Date.now() + 20_000; !ready && Date.now() < deadline;) {
         await sleep(1000)
         const shown = (await screenLines(run, environment, handle)).map((line) => line.trim()).filter(Boolean)
+        if (shown.includes(END)) return shown.filter(line => line.startsWith(LINE)).map(line => line.slice(LINE.length).trim())
         ready = shown[shown.length - 1] === READY
       }
       if (!ready) throw new RemoteError('終端機沒有準備好接收設定，沒有送出權杖。')
       await run(['terminal', 'send', ...environment, '--terminal', handle, '--text', secret, '--enter'], 20_000)
     }
-    for (let attempt = 0; attempt < 75; attempt += 1) {
+    for (const deadline = Date.now() + 25_000; Date.now() < deadline;) {
       await sleep(1000)
       const lines = await screenLines(run, environment, handle)
       if (lines.some((line) => line.trim() === END)) {
@@ -292,7 +293,7 @@ export async function runHostScript(
     }
     throw new RemoteError('設定逾時。')
   } finally {
-    await run(['terminal', 'close', ...environment, '--terminal', handle], 20_000).catch(() => undefined)
+    await run(['terminal', 'close', ...environment, '--terminal', handle], 5_000).catch(() => undefined)
   }
 }
 
@@ -304,12 +305,12 @@ export interface McpCheck {
   detail: string | null
 }
 
-function readMcpLines(lines: string[], url: string): McpCheck {
+export function readMcpLines(lines: string[], url: string): McpCheck {
   const status = lines.find((line) => line.startsWith('Status:'))?.slice(7).trim() ?? null
   const configured = lines.find((line) => line.startsWith('URL:'))?.slice(4).trim() ?? null
   if (!status && !configured) return { status: 'missing', detail: null }
   if (configured && configured !== url) return { status: 'other', detail: configured }
-  return /connected|✓/i.test(status ?? '') && !/fail|✗/i.test(status ?? '')
+  return /\bconnected\b|✓/i.test(status ?? '') && !/fail|✗/i.test(status ?? '')
     ? { status: 'ok', detail: status }
     : { status: 'failed', detail: status }
 }
@@ -338,47 +339,52 @@ export async function setupFixlyMcp(
   url: string,
   token: string
 ): Promise<McpCheck> {
-  const quotedUrl = shellQuote(url)
+  const prefix = shellQuote('{"type":"http","url":' + JSON.stringify(url) + ',"headers":{"Authorization":"Bearer ')
   const script = [
-    ECHO_READY,
-    'if IFS= read -rs FIXLY_MCP_TOKEN && [ -n "$FIXLY_MCP_TOKEN" ]; then ' +
-      'claude mcp remove --scope user fixly >/dev/null 2>&1; ' +
-      `claude mcp add --scope user --transport http fixly ${quotedUrl} --header "Authorization: Bearer $FIXLY_MCP_TOKEN" >/dev/null 2>&1 ` +
+    remoteScope(url),
+    'if [ "$mode" = other ]; then echo "FIXLY-""MCP Other"; elif [ -n "$mode" ]; then ' + ECHO_READY +
+      '; if IFS= read -rs FIXLY_MCP_TOKEN && [ -n "$FIXLY_MCP_TOKEN" ] && ' +
+      '{ [ "$mode" = absent ] || claude mcp remove --scope user fixly >/dev/null 2>&1; }; then ' +
+      `printf '%s%s%s' ${prefix} "$FIXLY_MCP_TOKEN" '"}}' | claude mcp add-json --scope user fixly - >/dev/null 2>&1 ` +
       '&& echo "FIXLY-""MCP Added"; fi',
     'unset FIXLY_MCP_TOKEN',
-    STATUS_LINES,
+    STATUS_LINES + '; fi',
     ECHO_END
   ].join('; ')
   const lines = await runHostScript(run, environmentId, workspaceId, script, token)
+  if (lines.includes('Other')) return { status: 'other', detail: null }
   if (!lines.includes('Added')) throw new RemoteError('設定失敗，請確認主機使用 Bash 且已安裝 Claude Code。')
   return readMcpLines(lines, url)
 }
 
-/** Explicit host cleanup must still work after the plugin credentials have been cleared. */
-export async function removeFixlyMcp(run: CliRun, environmentId: string | null, workspaceId: string): Promise<void> {
-  const script = 'claude mcp remove --scope user fixly >/dev/null 2>&1 && echo "FIXLY-""MCP Removed"; ' + ECHO_END
-  const lines = await runHostScript(run, environmentId, workspaceId, script)
-  if (!lines.includes('Removed')) throw new RemoteError('移除失敗。請確認已安裝 Claude Code，且使用者層級有 fixly 設定。')
+// A missing CLI or an unrecognised response must never count as absence.
+function remoteScope(url: string | null): string {
+  const same = url ? 'printf "%s\\n" "$info" | grep -Fxq ' + shellQuote('URL: ' + url) : 'true'
+  return [
+    'mode=;',
+    'info=$(claude mcp get fixly 2>&1 | sed \'s/\\r$//;s/^[[:space:]]*//\' | grep -E \'^(Scope:|URL:|No MCP server named "fixly"\\.)\');',
+    'if printf "%s\\n" "$info" | grep -q \'^No MCP server named "fixly"\\.\'; then mode=absent;',
+    'elif printf "%s\\n" "$info" | grep -Eq \'^Scope: User config( |$)\' && printf "%s\\n" "$info" | grep -q "^URL: ."; then',
+    'if ' + same + '; then mode=match; else mode=other; fi; fi'
+  ].join(' ')
 }
 
-/** An automatic cleanup must not remove a different server or a project override.
- * Keep the check and removal together on the host. Never return CLI headers or
- * send a token. Unknown output (including a missing CLI) requires manual review.
- */
-export async function cleanupFixlyMcp(
+/** Keep the preflight, scoped deletion and postcondition on the same host.
+ * Only an explicit request after forgetting the server can omit the URL. */
+export async function removeFixlyMcp(
   run: CliRun,
   environmentId: string | null,
   workspaceId: string,
-  url: string
+  url: string | null
 ): Promise<'removed' | 'absent' | 'other'> {
   const script = [
     '(',
-    'info=$(claude mcp get fixly 2>&1 | sed \'s/\\r$//;s/^[[:space:]]*//\' | grep -E \'^(Scope:|URL:|No MCP server named "fixly"\\.)\');',
-    'if printf "%s\\n" "$info" | grep -q \'^No MCP server named "fixly"\\.\'; then echo "FIXLY-""MCP Absent";',
-    'elif printf "%s\\n" "$info" | grep -Eq \'^Scope: User config( |$)\' && printf "%s\\n" "$info" | grep -q "^URL: ."; then',
-    'if printf "%s\\n" "$info" | grep -Fxq ' + shellQuote('URL: ' + url) + '; then',
-    'claude mcp remove --scope user fixly >/dev/null 2>&1 && echo "FIXLY-""MCP Removed";',
-    'else echo "FIXLY-""MCP Other"; fi; fi;',
+    remoteScope(url) + ';',
+    'if [ "$mode" = absent ]; then echo "FIXLY-""MCP Absent";',
+    'elif [ "$mode" = match ]; then',
+    'claude mcp remove --scope user fixly >/dev/null 2>&1 &&',
+    'claude mcp get fixly 2>&1 | grep -q \'^No MCP server named "fixly"\\.\' && echo "FIXLY-""MCP Removed";',
+    'elif [ "$mode" = other ]; then echo "FIXLY-""MCP Other"; fi;',
     ECHO_END,
     ')'
   ].join(' ')

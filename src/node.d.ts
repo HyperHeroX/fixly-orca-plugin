@@ -8,9 +8,17 @@ declare module 'node:child_process' {
   export function execFile(
     file: string,
     args: readonly string[],
-    options: { timeout?: number; maxBuffer?: number; windowsHide?: boolean; encoding: 'utf8' },
-    callback: (error: Error | null, stdout: string, stderr: string) => void
-  ): unknown
+    options: { cwd?: string; timeout?: number; maxBuffer?: number; windowsHide?: boolean; encoding: 'utf8' },
+    callback: (error: (Error & { killed?: boolean }) | null, stdout: string, stderr: string) => void
+  ): { stdin: { on(event: 'error', listener: () => void): { end(data?: string): void } } | null }
+}
+
+declare module 'node:fs/promises' {
+  export function readFile(path: string, encoding: 'utf8'): Promise<string>
+}
+
+declare module 'node:os' {
+  export function homedir(): string
 }
 
 declare module 'node:fs' {

@@ -11,7 +11,11 @@ const messages: Record<string, string> = {
   '無法確認 Bot 派送結果。請檢查 Bot 對話與工作區，確認尚未接手再移除紀錄重試。': 'Delivery unconfirmed. Check the bot chat and workspace before removing the record and retrying.',
   '無法確認這台主機的 Fixly MCP 已清除。': 'Could not verify Fixly MCP cleanup on this host.',
   '正在清理 Fixly MCP。': 'Fixly MCP cleanup is in progress.',
-  '請另行輸入這個站台的 AI 代理權杖。': 'Enter a separate AI agent token for this server.',
+  '請在 Fixly「我的 API Key」確認金鑰有效並啟用 MCP 共用。': 'Check that your key is active and enable MCP sharing under My API keys in Fixly.',
+  'Fixly MCP 指向其他站台，已保留原設定。': 'Fixly MCP points to a different server. The existing configuration was preserved.',
+  '這台主機沒有使用者層級的 Fixly MCP，無須移除。': 'No user-scope Fixly MCP entry remains on this host.',
+  '無法讀取 Claude Code 的使用者層級 Fixly 設定。': 'Could not read the user-scope Claude Code configuration for Fixly.',
+  '無法執行 Claude Code，請確認已安裝並可執行 claude。': 'Claude Code failed. Check that the claude command is installed and available.',
   '請輸入 1 到 1440 的整數。': 'Enter a whole number from 1 to 1440.',
   '開發者': 'Developer',
   '客戶': 'Customer',
@@ -109,7 +113,6 @@ export function englishMessage(text: string): string {
   return text
     .replace(/^已排入 (\d+) 張卡片，最多同時 (\d+) 個 agent 處理。$/, 'Queued $1 cards. Up to $2 agents can run at once.')
     .replace(/^Fixly MCP 已設定，但連不上 Fixly（(.*)）。請確認這台主機能連到 (.*)。$/, 'Fixly MCP is configured but cannot connect ($1). Check access to $2.')
-    .replace(/^這台主機的 Fixly MCP 指向另一個網址（(.*)），按「設定」會改為目前的 Fixly。$/, 'This entry points to $1. Set up Fixly MCP to replace it.')
     .replace(/^Fixly 回應錯誤（HTTP (\d+)）。$/, 'Fixly returned HTTP $1.')
     .replace(/^Fixly 回報錯誤：/, 'Fixly error: ')
     .replace(/^遠端 Orca 無法建立工作區或啟動 agent：/, 'Remote Orca could not create a workspace or start an agent. ')

@@ -61,7 +61,6 @@ import type {
 import {
   activateRemoteWorkspace,
   checkFixlyMcp,
-  cleanupFixlyMcp,
   cliRunner,
   codexModels,
   createRemoteWorktree,
@@ -78,6 +77,13 @@ import {
   type CliRun,
   type McpCheck
 } from './remote.ts'
+
+import { localMcp, type LocalMcp } from './local-mcp.ts'
+
+let localClient = localMcp
+export function useLocalMcp(client: LocalMcp): void {
+  localClient = client
+}
 
 const STATUS_ITEM = 'queue'
 const FULL_REFRESH_MS = 5 * 60_000
@@ -325,7 +331,7 @@ class FixlyWorker {
       handle('fixly.start', async ({ projectId, cardId }) => this.startCard(projectId, cardId)),
       handle('fixly.startAll', async ({ projectId }) => this.startAll(projectId)),
       handle('fixly.mcpCheck', async ({ host }) => this.mcp(host, 'check')),
-      handle('fixly.mcpSetup', async ({ host, agentToken, origin }) => this.mcp(host, 'setup', agentToken, origin)),
+      handle('fixly.mcpSetup', async ({ host, origin }) => this.mcp(host, 'setup', origin)),
       handle('fixly.mcpRemove', async ({ host }) => this.mcp(host, 'remove')),
       handle('fixly.openWorkspace', async ({ projectId, cardId }) => this.openWorkspace(projectId, cardId)),
       handle('fixly.forgetRun', async ({ projectId, cardId }) => this.forgetRun(projectId, cardId)),
@@ -833,18 +839,14 @@ class FixlyWorker {
         // Remove the local secret even if a host is offline or has no working CLI.
         await this.orca.secrets.delete(tokenKey(origin))
         this.token = null
-        const cli = orcaCli()
         // Freeze the visible list at confirmation. Previously recorded hosts that
         // aren't listed are reported as pending, never contacted by stale ID.
         const known = await this.knownMcpHosts(origin)
         const ids = new Set([...visible.map(host => host.key), ...known])
         await Promise.all([...ids].map(async host => {
           try {
-            if (!cli || !visible.some(item => item.key === host)) throw new RemoteError('offline')
-            const workspace = await this.hostWorkspace(host, cli)
-            if (!workspace) throw new RemoteError('unavailable')
-            const env = host === 'local' ? null : host.slice(RUNTIME.length)
-            const result = await cleanupFixlyMcp(cli, env, workspace, `${origin}/mcp`)
+            if (!visible.some(item => item.key === host)) throw new RemoteError('offline')
+            const result = await (await this.hostMcp(host)).remove(`${origin}/mcp`)
             if (result === 'removed') cleanup.removed++
             if (result === 'other') cleanup.skipped++
             this.hostChecks.set(host, { status: result === 'other' ? 'other' : 'missing', detail: null })
@@ -1390,61 +1392,62 @@ class FixlyWorker {
     })
   }
 
-  /** A workspace on the host to run a short setup script in. */
-  private async hostWorkspace(host: string, cli: CliRun): Promise<string | null> {
-    if (host === 'local') {
-      const rows = (await this.workspaceRows(true).catch(() => [])).filter(
-        (row) => hostOf(row.hostId) === 'local' && row.kind === 'worktree'
-      )
-      // Prefer a project the person mapped to Fixly, so the short setup terminal opens there.
-      const mapped = new Set(Object.values(this.mapping).filter((item) => hostOf(item.hostId) === 'local').map((item) => item.orcaProjectId))
-      return (rows.find((row) => row.projectId && mapped.has(row.projectId)) ?? rows[0])?.id ?? null
-    }
-    const environmentId = host.slice(RUNTIME.length)
+  private async hostMcp(host: string): Promise<LocalMcp> {
+    if (host === 'local') return localClient
+    const cli = orcaCli()
+    if (!cli) throw new RemoteError('找不到 Orca CLI。')
+    const env = host.slice(RUNTIME.length)
     const project = this.remoteList.find((item) => hostOf(item.hostId) === host)
-    return project ? projectWorkspace(cli, environmentId, project.id, project.path) : null
+    const workspace = project && await projectWorkspace(cli, env, project.id, project.path)
+    if (!workspace) throw new RemoteError('這台主機上沒有可以執行設定的工作區。')
+    return {
+      remove: url => removeFixlyMcp(cli, env, workspace, url),
+      check: url => checkFixlyMcp(cli, env, workspace, url),
+      setup: (url, token) => setupFixlyMcp(cli, env, workspace, url, token)
+    }
   }
 
-  private async mcp(host: unknown, action: 'check' | 'setup' | 'remove', agentToken?: unknown, targetOrigin?: unknown): Promise<Outcome> {
+  private async mcp(host: unknown, action: 'check' | 'setup' | 'remove', targetOrigin?: unknown): Promise<Outcome> {
     await this.settle()
     if (this.clearingCredentials) return this.outcome(false, '正在清理 Fixly MCP。')
     const origin = this.config.origin
     if (typeof host !== 'string' || !this.hostsView().some((item) => item.key === host)) return this.outcome(false, '找不到這台主機。')
     if (this.hostChecks.get(host)?.status === 'checking') return this.outcome(false, '這台主機正在處理其他要求。')
     const setup = action === 'setup'
-    const credential = typeof agentToken === 'string' ? agentToken.trim() : ''
-    if (setup && (!validToken(credential) || credential === this.token || origin !== targetOrigin)) {
-      return this.outcome(false, '請另行輸入這個站台的 AI 代理權杖。')
+    const credential = this.token
+    if ((action !== 'remove' && (!origin || !credential)) || (setup && targetOrigin !== origin)) {
+      return this.outcome(false, '請先完成 Fixly 連線設定。')
     }
-    if (action !== 'remove' && (!origin || !this.token)) return this.outcome(false, '請先完成 Fixly 連線設定。')
-    const cli = orcaCli()
-    if (!cli) return this.outcome(false, '找不到 Orca CLI。')
     this.hostChecks.set(host, { status: 'checking', detail: null })
     this.publish()
     let result: McpCheck
     try {
-      if (setup && origin) {
-        // Verify the separate token before changing the selected host. Never persist it in plugin state.
-        await listProjects({ origin, token: credential, purpose: 'agent', signal: this.abort.signal })
-        if (this.clearingCredentials || origin !== this.config.origin) throw new RemoteError('請先完成 Fixly 連線設定。')
+      if (setup && origin && credential) {
+        try {
+          await listProjects({ origin, token: credential, purpose: 'agent', signal: this.abort.signal })
+        } catch (error) {
+          if (error instanceof FixlyError && error.kind === 'auth') {
+            throw new RemoteError('請在 Fixly「我的 API Key」確認金鑰有效並啟用 MCP 共用。')
+          }
+          throw error
+        }
       }
-      const workspace = await this.hostWorkspace(host, cli)
-      if (!workspace) throw new RemoteError('這台主機上沒有可以執行設定的工作區。')
-      const environmentId = host === 'local' ? null : host.slice(RUNTIME.length)
+      const client = await this.hostMcp(host)
       if (action === 'remove') {
-        await removeFixlyMcp(cli, environmentId, workspace)
+        const removed = await client.remove(origin ? `${origin}/mcp` : null)
+        if (removed === 'other') throw new RemoteError('Fixly MCP 指向其他站台，已保留原設定。')
         if (origin) await this.saveMcpHosts(origin, (await this.knownMcpHosts(origin)).filter(id => id !== host))
         this.hostChecks.set(host, { status: 'missing', detail: null })
         this.publish()
-        return this.outcome(true, '已移除這台主機的使用者層級 Fixly MCP 與該處的權杖。')
+        return this.outcome(true, removed === 'absent' ? '這台主機沒有使用者層級的 Fixly MCP，無須移除。' : '已移除這台主機的使用者層級 Fixly MCP 與該處的權杖。')
       }
-      if (!origin || !this.token || origin !== this.config.origin) throw new RemoteError('請先完成 Fixly 連線設定。')
+      if (!origin || !credential || credential !== this.token || origin !== this.config.origin || this.clearingCredentials) throw new RemoteError('請先完成 Fixly 連線設定。')
       const url = `${origin}/mcp`
       // Track only IDs, including setups whose terminal times out after writing the entry.
       if (setup) await this.saveMcpHosts(origin, [...await this.knownMcpHosts(origin), host])
       result = setup
-        ? await setupFixlyMcp(cli, environmentId, workspace, url, credential)
-        : await checkFixlyMcp(cli, environmentId, workspace, url)
+        ? await client.setup(url, credential)
+        : await client.check(url)
     } catch (error) {
       const message = error instanceof Error ? error.message : '未知的錯誤'
       this.hostChecks.set(host, { status: 'error', detail: message })
@@ -1457,7 +1460,7 @@ class FixlyWorker {
       ok: setup ? '已設定 Fixly MCP，連線正常。' : 'Fixly MCP 連線正常。',
       failed: `Fixly MCP 已設定，但連不上 Fixly（${result.detail ?? '未知原因'}）。請確認這台主機能連到 ${origin}。`,
       missing: '這台主機的 Claude Code 還沒有設定 Fixly MCP。',
-      other: `這台主機的 Fixly MCP 指向另一個網址（${result.detail ?? ''}），按「設定」會改為目前的 Fixly。`
+      other: 'Fixly MCP 指向其他站台，已保留原設定。'
     }
     return this.outcome(result.status === 'ok', messages[result.status])
   }

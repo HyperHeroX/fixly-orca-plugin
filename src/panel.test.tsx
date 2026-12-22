@@ -406,7 +406,7 @@ test('the gear button opens the connection settings in place of the tabs, and cl
   assert.deepEqual(view.refusals, [])
 })
 
-test('MCP setup asks for a separate, transient agent token bound to the host and site', async () => {
+test('MCP setup confirms the host and site without requesting a second credential', async () => {
   const requests: unknown[] = []
   const origin = 'https://fixly.test'
   const current = sampleState({ hasToken: true, server: origin, serverInput: origin, hosts: [
@@ -421,12 +421,10 @@ test('MCP setup asks for a separate, transient agent token bound to the host and
   } }) })
   await view.press({ role: 'button', label: '設定' })
   await view.press({ role: 'button', text: '設定 Fixly MCP' })
-  const agentToken = `fixly_${'ff'.repeat(32)}`
-  await view.type({ label: 'AI 代理權杖', type: 'Input' }, agentToken)
+  assert.ok(!view.find({ label: 'AI 代理權杖', type: 'Input' }))
   assert.deepEqual(requests, [])
   await view.press({ role: 'button', text: '驗證並設定' })
-  assert.deepEqual(requests, [{ host: 'local', agentToken, origin }])
-  assert.ok(!JSON.stringify(view.persisted).includes(agentToken))
+  assert.deepEqual(requests, [{ host: 'local', origin }])
   assert.deepEqual(view.errors, [])
 })
 
