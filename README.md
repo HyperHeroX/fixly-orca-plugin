@@ -10,6 +10,8 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 **Board status (v0.17.2).** Open and In progress count cards by Fixly list stage, including cards assigned elsewhere. A blocked card stays in its list and shows the reason. Assign all counts only eligible cards. Dispatch history does not change either count.
 
+**Continue a card (v0.19).** Choose **Continue with bot** for a card assigned to you. Configure the bot to use the same Fixly account. The card stays assigned while the bot verifies the workspace and claims it again. Bulk and automatic dispatch still skip assigned cards. **Release claim** uses the shared key's MCP permissions after confirmation. Check the original chat before marking an interrupted run and retrying. This does not cancel a running bot.
+
 **Bot routing (v0.18).** In Projects, map a local or paired remote Orca project and choose Assigned bot or Bot team with a lead. Select the lead and 1–8 distinct collaborators for a team. Configure Fixly MCP on the responsible bot and enable automatic assignment when ready. Bots use their own permissions. The plugin lists local bots by ID, creates a temporary local terminal for sending the message and uses Orca CLI handoff to start a new chat on the selected bot. It closes only that sender. The lead asks members for read-only analysis and verification, checks their replies, makes the changes and reports on the card. This is coordinated through individual chats. No existing group room is required. Git cards are dispatched concurrently in separate worktrees. The plugin verifies the host, project ID and checkout, then gives the bot its exact workspace, path and branch to check before claiming. For a paired project, the local bot must use the selected remote environment and worktree for file operations, Git and testing. The bot uses its own Fixly MCP connection. Shared folders allow one writer. Choose 1–8 concurrent cards across projects (default 2). Tested with the Orca 1.4.317 CLI and simulated bot delivery.
 
 **Event delivery.** In **Settings → Card event polling**, enter a whole number from 1 to 1440 in **Interval (minutes)** and choose **Apply interval**. The default is one minute. The interval applies to all mapped projects and survives restarts. Use **Refresh** to check immediately. Settings also shows the MCP address and last successful poll. Without an API token no polling occurs. The first poll establishes a cursor. Existing cards stay available for manual assignment. A sent message is not proof of a claim. Check the bot chat and MCP access before retrying an unconfirmed handoff. Removing history never cancels a running bot.
@@ -76,7 +78,14 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 7. 群組協作透過個別 Bot 對話進行。主控 Bot 認領後依專長分派唯讀分析與驗證，等回覆後自行核對、修正與回報。分工與唯讀規則由任務指示要求，實際可用工具與權限由 Orca 設定。請勿授予協作成員不必要的寫入權限。
    指派給遠端專案的 Bot 仍在本機執行，需要一個本機工作區作為寄件位置。外掛不在寄件終端機輸入指令。Bot 在本機使用 Fixly MCP，透過配對的 Orca 在指定遠端工作區讀寫、執行 Git 與測試。配對中斷、專案路徑改變或工作區核對失敗時停止派送。請先確認這個 Bot 有權操作目標環境。
 
-8. 「已派送」表示 Orca 回傳訊息編號。外掛依 Fixly 事件追蹤認領、受阻、解除認領與結案。留言待審模式透過認領者的留言事件及卡片內本次回報標記辨識完成。超過十分鐘仍未認領、派送結果不明或漏寫標記時，請檢查 Bot 對話與卡片。移除紀錄只停止追蹤，請確認沒有進行中的工作才重試。
+8. 「已派送」表示 Orca 回傳訊息編號。外掛依 Fixly 事件追蹤認領、受阻、解除認領與結案。留言待審模式透過認領者的留言事件及卡片內本次回報標記辨識完成。超過十分鐘仍未認領、派送結果不明或漏寫標記時，請檢查 Bot 對話與卡片。可按「開啟 Bot 對話」查看進度或回覆。外掛依原 Bot 和這次派送的唯一標題找出對話。舊紀錄或改名後無法對應的對話，請到 Orca 的 Bot 分頁查看。
+
+### 接續自己認領的卡片
+
+- 卡片顯示「已指派給我」且沒有工作執行或排隊時，可按「繼續交給 Bot」。Bot 必須使用與外掛相同的 Fixly 帳號。認領成功前保留原負責人與列表，成功後由 Fixly 將開啟的卡片移到第一個處理中列表。批次和自動派送略過所有已指派卡片。
+- 要交給其他人時按「解除指派」並確認。這一步使用共用金鑰的 MCP 權限呼叫 `release_card`，只能解除自己的認領，卡片留在原列表。舊版唯讀金鑰須先在「我的 API Key」啟用 MCP 共用。
+- 有「無法處理」標記時，先到 Fixly 回覆，請發布者、PM 或管理員恢復處理。回外掛重新整理後再接續。
+- 若 Bot 意外停止，先開啟原對話確認。按「標記已中斷」並確認停止後，再回卡片按「重新派送給 Bot」。標記中斷只會結束追蹤。重新派送會建立新的對話和 Git 工作區，舊分支的未合併修改不會自動帶入。
 
 ### 自動化
 
@@ -131,7 +140,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 ## 運作方式
 
-- 背景程式（`src/worker.ts`）在外掛啟用期間持續執行，以 MCP Events 擴充的 `events/poll` 輪詢 `fixly.card.activity`（預設每 1 分鐘），有變動時重新讀取 `list_projects` 與 `list_cards`（只取無人領取的卡片）。
+- 背景程式（`src/worker.ts`）在外掛啟用期間持續執行，以 MCP Events 擴充的 `events/poll` 輪詢 `fixly.card.activity`（預設每 1 分鐘），有變動時重新讀取 `list_projects` 與 `list_cards`（依看板階段分組，保留已指派及受阻卡片）。
 - 對應專案有新卡片時發出桌面通知；狀態列顯示等待處理的卡片數，按一下立即重新整理。
 - 每個 Fixly 專案有自己的 agent 設定（「專案」分頁）。交給 agent、決定新卡片是否自動開工、組遠端啟動指令與 `agent.launch.before` hook 改寫啟動參數時，都使用卡片所屬專案的 agent、模型、思考能力、權限與完成方式（寫進給 agent 的指令）；同時處理上限是所有專案共用。
 - 交給 agent（自動或手動）：外掛重新確認卡片仍無人領取，再以 Orca 的 `workspace.create` 在對應專案的主機上建立名為 `fixly-<專案>-<卡片>` 的工作區並啟動 agent；資料夾專案則以 `agent.launch` 在資料夾工作區啟動。agent 需要人回應或完成時會發出通知，「處理中」分頁可開啟該工作區。

@@ -82,6 +82,13 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
       const events = body.params.cursor === null ? [] : fake.events.splice(0)
       return sse(body.id, { cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
     }
+    if (body.params.name === 'release_card') {
+      const { project_id, card_id } = body.params.arguments
+      const target = fake.cards[project_id]?.find((c: any) => c.id === card_id) as { assignee?: string }
+      if (target?.assignee !== 'agent@example.com' || headers['x-fixly-purpose'] !== 'agent') return new Response('{}', { status: 403 })
+      delete target.assignee
+      return sse(body.id, tool('Released'))
+    }
     if (body.params.name === 'get_card') return sse(body.id, tool(fake.report ?? 'No report'))
     if (body.params.name === 'list_projects') return sse(body.id, tool({ agent: 'agent@example.com', projects: fake.projects }))
     if (body.params.name === 'list_cards') {
@@ -1227,6 +1234,10 @@ function botHost() {
   main.useOrcaCli(async args => {
     calls.push(args)
     if (args[0] === 'environment') return { environments: [] }
+    if (args[0] === 'bot' && args[1] === 'chats') {
+      if (args[2] === 'open') return {}
+      return { chats: calls.filter(c => c[0] === 'orchestration').map(c => ({ id: peer, title: c[c.indexOf('--subject') + 1] })) }
+    }
     if (args[0] === 'bot') return { bots: [
       { name: 'Owner', id: lead, paused: false },
       { name: 'Developer', id: peer, paused: control.paused },
@@ -1369,7 +1380,7 @@ test('sends independent Git cards concurrently to fresh chats, keeps excess work
     const sender = 'term_identity:ws-fixly-1-' + id
     const args = cli.sends().find(a => a.includes(sender))!
     assert.equal(args[args.indexOf('--chat') + 1], 'new')
-    assert.ok(args.includes('Fixly 1-' + id + ' · fixly-web'))
+    assert.match(args[args.indexOf('--subject') + 1], new RegExp('^Fixly 1-' + id + ' · [a-f0-9]{8} · fixly-web$'))
     const body = args[args.indexOf('--body') + 1]
     assert.ok(body.includes('E:/work/ws-fixly-1-' + id) && body.includes('refs/heads/ws-fixly-1-' + id))
     assert.ok(body.includes('repo-1') && !body.includes('untrusted'))
@@ -1510,4 +1521,84 @@ test('paired folder single-bot assignment keeps one writer and never creates a l
   assert.equal((await worker.request('fixly.start', { projectId: 1, cardId: 6 })).ok, false)
   assert.equal(cli.sent.length, 1)
   assert.equal(cli.remote.of('worktree', 'create').length, 0)
+})
+
+const mine = { projectId: 1, cardId: 4, manual: { owner: 'agent@example.com', url: ORIGIN + '/projects/1/bugs/4', stage: 'open' as const } }
+
+test('explicitly continues my card, never releases or bulk dispatches it, and waits for the new claim', async () => {
+  const fake = fakeFixly()
+  const cli = botHost()
+  const issue = { ...card(4, 'Issue'), assignee: mine.manual.owner, list_id: 1 }
+  fake.cards[1] = [issue]
+  fake.projects[0] = { id: 1, name: 'Project', lists: [{ id: 1, stage: 'todo' }, { id: 2, stage: 'doing' }] }
+  worker = await mountWorker(main, { host: connected() })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single } })
+  await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok, false)
+  assert.equal(cli.sends().length, 0)
+  const started = await worker.request('fixly.start', mine)
+  assert.ok(started.ok)
+  assert.equal(started.state.runs[0].claimed, false)
+  assert.equal(started.state.progress?.length, 0)
+  assert.equal((await worker.request('fixly.start', mine)).ok, false)
+  assert.equal((await worker.request('fixly.release', mine)).ok, false)
+  assert.equal(cli.sends().length, 1)
+  assert.ok(cli.sends()[0].some(arg => arg.includes('同一帳號執行 claim_card')))
+  assert.ok(!fake.seen.some(req => req.name === 'release_card'))
+  assert.ok((await worker.request('fixly.chat', mine)).ok)
+  assert.ok(cli.calls.some(c => c[2] === 'open' && c[3] === peer && c.includes(lead)))
+  issue.list_id = 2
+  fake.events.push({ data: { project_id: 1, card_id: '4', kind: 'card_claimed', actor: mine.manual.owner } })
+  const refreshed = (await worker.request('fixly.refresh')).state
+  assert.equal(refreshed.progress?.[0].cardId, 4)
+  assert.equal(refreshed.projects[0].cards.length, 0)
+  assert.equal(refreshed.runs[0].botStatus, 'claimed')
+})
+
+test('release and resume recheck ownership, site, stage and blockers before any action', async () => {
+  const fake = fakeFixly()
+  const cli = botHost()
+  const issue = { ...card(4, 'Issue'), assignee: mine.manual.owner, blocked_reason: '' }
+  fake.cards[1] = [issue]
+  worker = await mountWorker(main, { host: connected() })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: team } })
+  for (const change of [{ url: 'https://other.test' }, { stage: 'progress' as const }, { owner: 'other' }]) {
+    const stale = { ...mine, manual: { ...mine.manual, ...change } }
+    assert.equal((await worker.request('fixly.release', stale)).ok, false)
+    assert.equal((await worker.request('fixly.start', stale)).ok, false)
+  }
+  for (const [owner, reason] of [['other', ''], [mine.manual.owner, 'blocked']]) {
+    issue.assignee = owner
+    issue.blocked_reason = reason
+    assert.equal((await worker.request('fixly.release', mine)).ok, false)
+    assert.equal((await worker.request('fixly.start', mine)).ok, false)
+  }
+  issue.blocked_reason = ''
+  assert.equal(cli.sends().length, 0)
+  const released = await worker.request('fixly.release', mine)
+  assert.ok(released.ok)
+  assert.equal(released.state.projects[0].cards[0].assignee, null)
+  assert.equal((await worker.request('fixly.release', mine)).ok, false)
+  assert.deepEqual(fake.seen.filter(r => r.purpose === 'agent').map(r => r.name), ['release_card'])
+})
+
+test('interrupted remote team can retry in progress, with distinct checkout and stale action protection', async () => {
+  const fake = fakeFixly()
+  const cli = pairedBotCli()
+  fake.cards[1] = [{ ...card(4, 'Issue'), assignee: mine.manual.owner, list_id: 2 }]
+  fake.projects[0] = { id: 1, name: 'Project', lists: [{ id: 2, stage: 'doing' }] }
+  worker = await mountWorker(main, { host: connected() })
+  await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'runtime:' + ENV + '|repo-shop' })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: team } })
+  const input = { ...mine, manual: { ...mine.manual, stage: 'progress' as const } }
+  const started = await worker.request('fixly.start', input)
+  assert.ok(started.ok)
+  const run = started.state.runs[0]
+  assert.equal((await worker.request('fixly.forgetRun', mine)).ok, false)
+  assert.equal((await worker.request('fixly.interrupt', { ...mine, startedAt: 1 })).ok, false)
+  assert.ok((await worker.request('fixly.interrupt', { ...mine, startedAt: run.startedAt })).ok)
+  const retry = await worker.request('fixly.start', input)
+  assert.ok(retry.ok)
+  assert.notEqual(retry.state.runs[0].workspaceId, run.workspaceId)
+  assert.equal(cli.sent.length, 2)
 })

@@ -625,3 +625,60 @@ test('a local bot mapped to a paired remote project enables manual, bulk and aut
   assert.deepEqual(sent, [{ projectId: 1, cardId: 4 }])
   assert.deepEqual(view.errors, [])
 })
+
+test('my assigned card supports explicit continue and confirmed release without inflating bulk actions', async () => {
+  const state = sampleState({ bots: [{ id: 'lead', name: 'Lead', paused: false }] })
+  const project = state.projects[0]
+  project.settings.bot = { mode: 'single', lead: 'lead', members: [] }
+  const first = project.cards[0]
+  first.assignee = state.connection.login
+  project.cards.push({ ...first, id: 5, assignee: 'another' }, { ...first, id: 6, assignee: null })
+  const started: unknown[] = []
+  const released: unknown[] = []
+  const result = { ok: true, message: null, state }
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => state,
+    'fixly.start': input => { started.push(input); return result },
+    'fixly.release': input => { released.push(input); return result }
+  } }) })
+  assert.ok(view.find({ text: '全部交給 Bot（1）' }))
+  assert.equal(view.findAll({ text: '繼續交給 Bot' }).length, 1)
+  assert.equal(view.findAll({ text: '解除指派' }).length, 1)
+  await view.press({ text: '解除指派' })
+  await view.press({ text: '取消' })
+  assert.equal(released.length, 0)
+  await view.press({ text: '解除指派' })
+  await view.press({ text: '確認解除' })
+  assert.equal(released.length, 1)
+  await view.press({ text: 'English' })
+  await view.press({ text: 'Continue with bot' })
+  assert.deepEqual(started, [{ projectId: 1, cardId: 4, manual: { owner: state.connection.login, stage: 'open', url: first.url } }])
+  assert.deepEqual(released, started)
+  assert.deepEqual(view.errors, [])
+})
+
+test('active bot keeps the original chat and requires confirmation of interruption', async () => {
+  const state = sampleState()
+  const issue = state.projects[0].cards[0]
+  issue.assignee = state.connection.login
+  issue.dispatched = true
+  state.runs = [{ projectId: 1, cardId: issue.id, key: issue.key, state: 'waiting', workspaceId: 'ws',
+    startedAt: 123, agent: 'Bot', choice: null, hasChat: true, botStatus: 'sent', remote: false, claimed: false,
+    title: issue.title, isolation: 'worktree', blocked: false, url: issue.url }]
+  const calls: string[] = []
+  const result = { ok: true, message: null, state }
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => state,
+    'fixly.chat': () => { calls.push('chat'); return result },
+    'fixly.interrupt': input => { calls.push(String(input.startedAt)); return result }
+  } }) })
+  assert.equal(view.find({ text: '解除指派' }), null)
+  await view.press({ text: '查看進度' })
+  await view.press({ text: '開啟 Bot 對話並回覆' })
+  assert.equal(view.find({ text: '移除紀錄' }), null)
+  await view.press({ text: '標記已中斷' })
+  assert.deepEqual(calls, ['chat'])
+  await view.press({ text: '已確認停止' })
+  assert.deepEqual(calls, ['chat', '123'])
+  assert.deepEqual(view.errors, [])
+})

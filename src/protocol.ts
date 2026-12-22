@@ -36,6 +36,13 @@ export function canAssign(card: Pick<QueueCard, 'assignee' | 'blockedReason' | '
   return !card.assignee && !card.blockedReason && !card.dispatched && !card.queued
 }
 
+/** Explicit per-card actions only. Never used for bulk or automatic assignment. */
+export function isMine(assignee: string | null | undefined, login: string | null): boolean {
+  return Boolean(login && !login.endsWith('…') && login === assignee)
+}
+
+export type ManualCard = { url: string; owner: string | null; stage: 'open' | 'progress' }
+
 export type AgentName = 'claude' | 'codex'
 export type FinishMode = 'comment' | 'resolve'
 /** `auto`: Claude Code auto mode (risky actions and prompt injection blocked); `manual`: every action confirmed; `inherit`: Orca's own agent arguments. */
@@ -99,6 +106,7 @@ export interface QueueProject {
 export type Isolation = 'worktree' | 'folder'
 
 export interface RunView {
+  hasChat?: boolean
   botStatus?: 'pending' | 'sent' | 'claimed' | 'reported' | 'closed' | 'stopped' | 'unknown'
   projectId: number
   cardId: number
@@ -205,7 +213,10 @@ declare module 'orca' {
     /** Which Fixly projects belong to the focused Orca workspace. */
     'fixly.focus': { input: { workspaceId: string | null }; output: Focus }
     /** Creates a workspace for the card and starts the agent there. */
-    'fixly.start': { input: { projectId: number; cardId: number }; output: Outcome }
+    'fixly.start': { input: { projectId: number; cardId: number; manual?: ManualCard }; output: Outcome }
+    'fixly.release': { input: { projectId: number; cardId: number; manual: ManualCard }; output: Outcome }
+    'fixly.chat': { input: { projectId: number; cardId: number }; output: Outcome }
+    'fixly.interrupt': { input: { projectId: number; cardId: number; startedAt: number }; output: Outcome }
     /** Queues every waiting card of a project; they start as agent slots free up. */
     'fixly.startAll': { input: { projectId: number }; output: Outcome }
     /** Checks whether Claude Code on a host has a working Fixly MCP server. */

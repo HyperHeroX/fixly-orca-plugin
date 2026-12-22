@@ -32,7 +32,7 @@ import {
 } from 'orca'
 import { EFFORTS, validModel } from './launch.ts'
 import { englishMessage } from './english.ts'
-import { canAssign, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
+import { canAssign, isMine, type ManualCard, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import type {
   AgentName,
   BoardProgress,
@@ -130,8 +130,8 @@ function cardNumber(key: string | null, cardId: number): string {
   return key ?? `ID ${cardId}`
 }
 
-function startCard(projectId: number, cardId: number, key: string | null): void {
-  void act(`start:${projectId}:${cardId}`, () => plugin.request('fixly.start', { projectId, cardId }, { timeoutMs: 120_000 })).then(
+function startCard(projectId: number, cardId: number, key: string | null, manual?: ManualCard): void {
+  void act(`start:${projectId}:${cardId}`, () => plugin.request('fixly.start', { projectId, cardId, ...(manual ? { manual } : {}) }, { timeoutMs: 120_000 })).then(
     (ok) => {
       if (ok) {
         set(tab, 'runs')
@@ -296,7 +296,59 @@ function botProblem(project: QueueProject, current: PanelState): string | null {
   return null
 }
 
-function CardRow(project: QueueProject, card: QueueCard, disabled: boolean) {
+function ManualActions(current: PanelState, project: QueueProject, card: QueueCard | BoardProgress) {
+  const projectId = project.projectId
+  const cardId = 'id' in card ? card.id : card.cardId
+  const run = current.runs.find(r => r.projectId === projectId && r.cardId === cardId)
+  if (card.blockedReason || ('id' in card && (card.dispatched || card.queued)) || (run && run.state !== 'done')) return null
+  const mine = isMine(card.assignee, current.connection.login)
+  if (!mine && ('id' in card || card.assignee || !project.settings.bot)) return null
+  const manual: ManualCard = { url: card.url, owner: card.assignee ?? null, stage: 'id' in card ? 'open' : 'progress' }
+  const release = 'release:' + card.url + ':' + manual.stage + ':' + manual.owner
+  const disabled = Boolean(read(busy)) || current.connection.state !== 'ok'
+  if (mine && read(confirmAction) === release) {
+    return <Callout tone="warning" title={t('解除這張卡片的指派？', 'Release this card?')}>
+      <Text size="xs">{t('將使用共用 API Key 解除你的認領。其他人可接手，卡片留在原列表。', 'Use the shared API key to release your claim. Others can take over. The list stays the same.')}</Text>
+      <Row wrap gap="xs">
+        <Button size="sm" variant="ghost" onPress={() => set(confirmAction, null)}>{t('取消', 'Cancel')}</Button>
+        <Button size="sm" tone="danger" disabled={disabled} onPress={() => {
+          set(confirmAction, null)
+          void act(release, () => plugin.request('fixly.release', { projectId, cardId, manual }, { timeoutMs: 120_000 }))
+        }}>{t('確認解除', 'Confirm release')}</Button>
+      </Row>
+    </Callout>
+  }
+  return <Stack gap="xs">
+    {mine && project.settings.bot ? <Text muted size="xs">{t('Bot 須使用你的 Fixly 帳號認領。', 'The bot must claim with your Fixly account.')}</Text> : null}
+    <Row gap="xs" wrap>
+      {project.settings.bot ? <Button size="sm" icon="agent"
+        disabled={disabled || Boolean(botProblem(project, current))}
+        onPress={() => startCard(projectId, cardId, card.key, manual)}>
+        {run?.botStatus === 'stopped' ? t('重新派送給 Bot', 'Retry bot dispatch') : mine ? t('繼續交給 Bot', 'Continue with bot') : t('交給 Bot', 'Assign to bot')}
+      </Button> : null}
+      {mine ? <Button size="sm" variant="ghost" disabled={disabled} onPress={() => set(confirmAction, release)}>
+        {t('解除指派', 'Release claim')}
+      </Button> : null}
+    </Row>
+  </Stack>
+}
+
+function BlockedActions(url: string) {
+  return <Stack gap="xs">
+    <Text size="xs" muted>{t('請先留言補充資訊，由發布者、PM 或管理員按「恢復處理」，再回來重新整理。', 'Reply on the card and have the reporter, PM or admin resume it. Then refresh here.')}</Text>
+    <Button size="sm" icon="open-external" onPress={() => openInFixly(url)}>{t('到 Fixly 回覆並恢復處理', 'Reply and resume in Fixly')}</Button>
+  </Stack>
+}
+
+function ProgressActions(card: BoardProgress) {
+  const current = read(state)
+  const project = current?.projects.find(p => p.projectId === card.projectId)
+  if (!current || !project) return null
+  if (card.blockedReason) return BlockedActions(card.url)
+  return ManualActions(current, project, card)
+}
+
+function CardRow(current: PanelState, project: QueueProject, card: QueueCard, disabled: boolean) {
   const pending = read(busy) === `start:${project.projectId}:${card.id}`
   return (
     <Box key={`card-${project.projectId}-${card.id}`} border radius="md" padding="sm">
@@ -304,7 +356,7 @@ function CardRow(project: QueueProject, card: QueueCard, disabled: boolean) {
         <Text weight="medium">{card.title || t('未命名卡片', 'Untitled card')}</Text>
         <Row gap="xs" wrap align="center">
           {card.blockedReason ? <Badge tone="danger">{t('無法處理', 'Blocked')}</Badge> : null}
-          {card.assignee ? <Badge>{t('已指派', 'Assigned')}</Badge> : null}
+          {card.assignee ? <Badge>{isMine(card.assignee, current.connection.login) ? t('已指派給我', 'Assigned to me') : t('已指派', 'Assigned')}</Badge> : null}
           {card.dispatched ? <Badge tone="accent">{t('已派送', 'Dispatched')}</Badge> : null}
           {card.queued ? <Badge tone="accent">{t('排隊中', 'Queued')}</Badge> : null}
           {card.listName ? <Badge>{card.listName}</Badge> : null}
@@ -315,6 +367,8 @@ function CardRow(project: QueueProject, card: QueueCard, disabled: boolean) {
         </Row>
         {card.assignee ? <Text muted size="xs">{card.assignee}</Text> : null}
         {card.blockedReason ? Blocker(card.blockedReason) : null}
+        {card.blockedReason ? BlockedActions(card.url) : ManualActions(current, project, card)}
+        {card.dispatched ? <Button size="sm" variant="outline" onPress={() => set(tab, 'runs')}>{t('查看進度', 'View progress')}</Button> : null}
         <Row gap="xs" wrap>
           {canAssign(card) ? <Button
             size="sm"
@@ -322,9 +376,12 @@ function CardRow(project: QueueProject, card: QueueCard, disabled: boolean) {
             disabled={disabled || !project.orcaProjectKey || project.orcaProjectMissing}
             onPress={() => startCard(project.projectId, card.id, card.key)}
           >
-            {pending ? t('建立中…', 'Creating…') : project.settings.bot ? t('交給 Bot', 'Assign to bot') : t('交給 agent', 'Assign to agent')}
+            {pending ? t('建立中…', 'Creating…') : project.settings.bot
+              ? current.runs.some(r => r.projectId === project.projectId && r.cardId === card.id && r.botStatus === 'stopped')
+                ? t('重新派送給 Bot', 'Retry bot dispatch') : t('交給 Bot', 'Assign to bot')
+              : t('交給 agent', 'Assign to agent')}
           </Button> : null}
-          <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(card.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button>
+          {!card.blockedReason ? <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(card.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button> : null}
         </Row>
       </Stack>
     </Box>
@@ -400,7 +457,7 @@ function QueueTab(current: PanelState) {
             </Row> : null}
             <Stack gap="sm">
               {project.cards.map((card) => (
-                CardRow(project, card, disabled || Boolean(botProblem(project, current)))
+                CardRow(current, project, card, disabled || Boolean(botProblem(project, current)))
               ))}
             </Stack>
             </Stack>
@@ -441,7 +498,8 @@ function BoardRow(card: BoardProgress) {
           <Badge>Fixly</Badge>
         </Row>
         {BoardInfo(card)}
-        <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(card.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button>
+        {ProgressActions(card)}
+        {!card.blockedReason ? <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(card.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button> : null}
       </Stack>
     </Box>
   )
@@ -449,6 +507,7 @@ function BoardRow(card: BoardProgress) {
 
 function RunRow(run: RunView, board?: BoardProgress) {
   // Running but not yet claimed in Fixly: the board still shows the card where it was.
+  const interrupt = 'interrupt:' + run.url + ':' + run.startedAt
   const unclaimed = !board && !run.blocked && run.claimed === false && run.state !== 'done'
   const botLabels = {
     sent: run.state === 'waiting' ? t('尚未認領，請檢查 Bot', 'Unclaimed · check bot') : t('已派送，等待認領', 'Sent · awaiting claim'), pending: t('派送中', 'Sending'),
@@ -474,11 +533,15 @@ function RunRow(run: RunView, board?: BoardProgress) {
           <RelativeTime at={run.startedAt} muted />
         </Row>
         {board ? BoardInfo(board) : null}
+        {board ? ProgressActions(board) : null}
+        {run.hasChat ? <Button size="sm" onPress={() => void act('chat', () => plugin.request('fixly.chat', { projectId: run.projectId, cardId: run.cardId }, { timeoutMs: 50_000 }))}>
+          {run.state === 'waiting' ? t('開啟 Bot 對話並回覆', 'Open bot chat to reply') : t('開啟 Bot 對話', 'Open bot chat')}
+        </Button> : null}
         {run.blocked && !board ? (
           <Text muted size="xs">{t('agent 已在卡片說明原因並標記「無法處理」。發布者或管理員補充資訊或做出決定後，在 Fixly 按「恢復處理」，再開啟工作區請 agent 繼續。', 'The agent explained the blocker on the card. After the reporter or admin responds, resume the card in Fixly and ask the agent to continue in its workspace.')}</Text>
         ) : null}
         {run.botStatus && unclaimed ? (
-          <Text muted size="xs">{t('請查看 Bot 對話與 Fixly MCP 權限。移除紀錄不會取消派送，請確認沒有執行中的工作再重試。', 'Check the bot chat and Fixly MCP access. Removing history does not cancel the job. Confirm it is inactive before retrying.')}</Text>
+          <Text muted size="xs">{t('請查看 Bot 對話與 Fixly MCP 權限。確認 Bot 已停止後，才可標記中斷並重新派送。', 'Check the bot chat and Fixly MCP access. Confirm the bot stopped before marking it interrupted and retrying.')}</Text>
         ) : null}
         {!run.botStatus && unclaimed && run.state !== 'starting' ? (
           <Text muted size="xs">{t('agent 還沒在 Fixly 認領這張卡片，看板上的卡片也還沒移到「處理中」。一直沒有變化時，請開啟工作區查看：agent 可能在等你允許使用 Fixly 的工具，或還沒設定 Fixly 的 MCP。', 'The agent has not claimed the card or moved it to In progress yet. Open the workspace to check whether it needs tool approval or Fixly MCP setup.')}</Text>
@@ -489,14 +552,26 @@ function RunRow(run: RunView, board?: BoardProgress) {
             icon="folder"
             onPress={() => void act('open', () => plugin.request('fixly.openWorkspace', { projectId: run.projectId, cardId: run.cardId }))}
           >{t('開啟工作區', 'Open workspace')}</Button>
-          <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(run.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button>
-          <Button
+          {!board?.blockedReason ? <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(run.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button> : null}
+          {run.botStatus && run.state !== 'done' ? run.botStatus !== 'pending' ? (
+            <Button size="sm" variant="ghost" onPress={() => set(confirmAction, interrupt)}>{t('標記已中斷', 'Mark interrupted')}</Button>
+          ) : null : <Button
             size="sm"
             variant="ghost"
             icon="close"
             onPress={() => void act('forget', () => plugin.request('fixly.forgetRun', { projectId: run.projectId, cardId: run.cardId }))}
-          >{t('移除紀錄', 'Remove from history')}</Button>
+          >{t('移除紀錄', 'Remove from history')}</Button>}
         </Row>
+        {read(confirmAction) === interrupt && run.state !== 'done' ? <Callout tone="warning" title={t('Bot 已經停止了嗎？', 'Has the bot stopped?')}>
+          <Text size="xs">{t('這只會結束外掛追蹤，不會停止 Bot。請先確認原對話已停止，避免重複處理。', 'This ends tracking only. Check the original bot chat has stopped to prevent duplicate work.')}</Text>
+          <Row gap="xs" wrap>
+            <Button size="sm" variant="ghost" onPress={() => set(confirmAction, null)}>{t('取消', 'Cancel')}</Button>
+            <Button size="sm" tone="danger" onPress={() => {
+              set(confirmAction, null)
+              void act(interrupt, () => plugin.request('fixly.interrupt', { projectId: run.projectId, cardId: run.cardId, startedAt: run.startedAt }))
+            }}>{t('已確認停止', 'Confirm stopped')}</Button>
+          </Row>
+        </Callout> : null}
       </Stack>
     </Box>
   )

@@ -68,7 +68,7 @@ let lastRequestId = 0
 
 const META = {
   'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.18.0' },
+  'io.modelcontextprotocol/clientInfo': { name: 'orca-fixly-plugin', version: '0.19.0' },
   'io.modelcontextprotocol/clientCapabilities': {}
 }
 
@@ -287,7 +287,7 @@ export function parseProjects(value: unknown): ProjectsAnswer {
     const role = plainText(item.role, 40)
     projects.push({ id: projectId, name: plainText(item.name, 80) || `專案 ${projectId}`, role: role || null, lists })
   }
-  return { login: plainText(value.agent, 120), projects }
+  return { login: plainText(value.agent, 320), projects }
 }
 
 export function parseCards(value: unknown): CardSummary[] {
@@ -301,7 +301,7 @@ export function parseCards(value: unknown): CardSummary[] {
     cards.push({
       id: cardId,
       listId: id(item.list_id),
-      assignee: plainText(item.assignee, 120) || null,
+      assignee: plainText(item.assignee, 320) || null,
       blockedReason: plainText(item.blocked_reason, 240) || null,
       key: cardKey(item.key),
       title: plainText(item.title, 120),

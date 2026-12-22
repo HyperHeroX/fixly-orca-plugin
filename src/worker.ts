@@ -16,8 +16,8 @@
 //   the person chose to keep Orca's own agent arguments.
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
-import { botBrief, gitBotTarget, remoteBotTarget, handOff, listBots, type BotTarget } from './bots.ts'
-import { canAssign, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
+import { botBrief, gitBotTarget, remoteBotTarget, handOff, listBots, openBotChat, type BotTarget } from './bots.ts'
+import { canAssign, isMine, type ManualCard, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import {
   FixlyError,
   callTool,
@@ -44,7 +44,7 @@ import {
   type PermissionMode
 } from './launch.ts'
 import { agentPrompt, cardUrl, promptMarker, workspaceName, type Finish } from './prompt.ts'
-import { applyChange, choiceOf, copySettings, defaultProjectSettings, readAllSettings } from './project-settings.ts'
+import { applyChange, botId, choiceOf, copySettings, defaultProjectSettings, readAllSettings } from './project-settings.ts'
 import type {
   BotOption,
   BotRoute,
@@ -169,6 +169,7 @@ function choiceLabel(choice: AgentChoice): string {
 
 type Run = {
   botStatus?: RunView['botStatus']
+  chat?: { lead: string; subject: string }
   marker?: string
   claimant?: string
   projectId: number
@@ -329,7 +330,10 @@ class FixlyWorker {
       handle('fixly.focus', async ({ workspaceId }) => this.focus(workspaceId)),
       handle('fixly.mapProject', async ({ projectId, orcaProjectKey }) => this.mapProject(projectId, orcaProjectKey)),
       handle('fixly.projectSettings', async ({ projectId, change }) => this.changeProjectSettings(projectId, change)),
-      handle('fixly.start', async ({ projectId, cardId }) => this.startCard(projectId, cardId)),
+      handle('fixly.start', async ({ projectId, cardId, manual }) => this.startCard(projectId, cardId, manual)),
+      handle('fixly.release', async ({ projectId, cardId, manual }) => this.release(projectId, cardId, manual)),
+      handle('fixly.chat', async ({ projectId, cardId }) => this.openChat(projectId, cardId)),
+      handle('fixly.interrupt', async ({ projectId, cardId, startedAt }) => this.interrupt(projectId, cardId, startedAt)),
       handle('fixly.startAll', async ({ projectId }) => this.startAll(projectId)),
       handle('fixly.mcpCheck', async ({ host }) => this.mcp(host, 'check')),
       handle('fixly.mcpSetup', async ({ host, origin }) => this.mcp(host, 'setup', origin)),
@@ -523,6 +527,8 @@ class FixlyWorker {
         ...(entry.blocked === true ? { blocked: true } : {}),
         ...(typeof entry.botStatus === 'string' ? {
           botStatus: (entry.botStatus === 'pending' ? 'unknown' : entry.botStatus) as RunView['botStatus'],
+          ...(isRecord(entry.chat) && botId(entry.chat.lead) && typeof entry.chat.subject === 'string'
+            ? { chat: { lead: entry.chat.lead, subject: entry.chat.subject } } : {}),
           ...(typeof entry.marker === 'string' ? { marker: entry.marker } : {}),
           ...(typeof entry.claimant === 'string' ? { claimant: entry.claimant } : {})
         } : {}),
@@ -967,7 +973,7 @@ class FixlyWorker {
     }
   }
 
-  private async startBot(connection: Connection, target: Mapping, projectId: number, card: CardSummary, route: BotRoute, finish: Finish) {
+  private async startBot(connection: Connection, target: Mapping, projectId: number, card: CardSummary, route: BotRoute, finish: Finish, manual?: ManualCard) {
     const fail = (message: string, retry = false) => ({ ok: false, message, retry })
     const host = hostOf(target.hostId)
     const environment = host.startsWith(RUNTIME) ? host.slice(RUNTIME.length) : null
@@ -1004,6 +1010,8 @@ class FixlyWorker {
     if (!current()) return fail('請先完成 Fixly 連線設定。')
     const folder = target.kind === 'folder'
     const key = runKey(projectId, card.id)
+    const suffix = randomUUID().slice(0, 8)
+    const name = workspaceName(projectId, card.id) + (manual || this.runs[key] ? '-' + suffix : '')
     const isolation = folder ? 'folder' : 'worktree'
     if (folder && this.folderStarts.has(project.key)) return fail('資料夾正在處理其他卡片。', true)
     if (folder) this.folderStarts.add(project.key)
@@ -1013,7 +1021,7 @@ class FixlyWorker {
       let destination: BotTarget | null
       if (environment) {
         const created = folder ? null :
-          await createRemoteWorktree(cli, environment, project.id, workspaceName(projectId, card.id), 'skip')
+          await createRemoteWorktree(cli, environment, project.id, name, 'skip')
         const id = created ? created.id : await projectWorkspace(cli, environment, project.id, project.path)
         if (!id) return fail('找不到這個資料夾專案的工作區。')
         workspaceId = id
@@ -1028,7 +1036,7 @@ class FixlyWorker {
           : null
       } else {
         const created = await this.orca.host.call('workspace.create', {
-          projectId: target.orcaProjectId, hostId: 'local', name: workspaceName(projectId, card.id), setup: 'skip'
+          projectId: target.orcaProjectId, hostId: 'local', name, setup: 'skip'
         })
         workspaceId = created.workspaceId
         destination = await gitBotTarget(cli, workspaceId, project.id, project.path).catch(() => null)
@@ -1052,7 +1060,12 @@ class FixlyWorker {
       }
       const brief = botBrief(route, destination, connection.origin, projectId, card.id, finish, isolation, marker)
       const label = project.name.replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 48)
-      const subject = `Fixly ${projectId}-${card.id} · ${label}`
+      const subject = `Fixly ${projectId}-${card.id} · ${suffix} · ${label}`
+      run.chat = { lead: lead.id, subject }
+      if (manual) {
+        const latest = await this.manualCard(connection, projectId, card.id, manual)
+        if (!latest || !current()) return fail('卡片狀態已變更，請重新整理。')
+      }
       try {
         await handOff(cli, sender ?? destination.selector, lead.id, subject, brief, async () => {
           if (!current()) throw new Error('Settings changed')
@@ -1068,7 +1081,7 @@ class FixlyWorker {
           await this.saveRuns()
         }
         this.publish()
-        return fail('無法確認 Bot 派送結果。請檢查 Bot 對話與工作區，確認尚未接手再移除紀錄重試。')
+        return fail('無法確認 Bot 派送結果。請檢查 Bot 對話與工作區，確認已停止後再標記中斷並重試。')
       }
       if (run.botStatus === 'pending') {
         run.botStatus = 'sent'
@@ -1083,9 +1096,62 @@ class FixlyWorker {
     }
   }
 
-  private async startCard(projectId: unknown, cardId: unknown): Promise<Outcome> {
+  private async readBoard(connection: Connection, project: FixlyProject) {
+    const board = await listBoardCards(connection, project)
+    if (this.stopped || this.clearingCredentials || connection.origin !== this.config.origin ||
+        connection.token !== this.token || !this.mapping[String(project.id)]) return null
+    this.cards.set(project.id, board)
+    return board
+  }
+
+  private async manualCard(connection: Connection, projectId: number, cardId: number, manual: ManualCard) {
+    if (manual.url !== cardUrl(connection.origin, projectId, cardId) ||
+        (manual.stage !== 'open' && manual.stage !== 'progress') ||
+        this.queue.some(q => q.projectId === projectId && q.cardId === cardId)) return null
+    const { login, projects } = await listProjects(connection)
+    const project = projects.find(p => p.id === projectId)
+    if (!project || login !== this.connection.login) return null
+    const board = await this.readBoard(connection, project)
+    const card = board?.[manual.stage].find(c => c.id === cardId)
+    if (!card || card.blockedReason || card.assignee !== manual.owner || this.activeRun(projectId, cardId)) return null
+    return isMine(card.assignee, login) || (manual.stage === 'progress' && !card.assignee) ? card : null
+  }
+
+  private async release(projectId: number, cardId: number, manual: ManualCard): Promise<Outcome> {
     await this.settle()
-    const result = await this.startCardNow(projectId, cardId)
+    const connection = this.connectionInfo()
+    const key = runKey(projectId, cardId)
+    const stale = () => this.outcome(false, '卡片狀態已變更，請重新整理。')
+    if (!positiveId(projectId) || !positiveId(cardId) || !manual?.owner || this.starting.has(key) ||
+        !connection || this.authFailed || this.activeRun(projectId, cardId)) return stale()
+    this.starting.add(key)
+    try {
+      const card = await this.manualCard(connection, projectId, cardId, manual)
+      if (!card || !isMine(card.assignee, this.connection.login)) return stale()
+      // Only this explicitly confirmed operation uses shared MCP permissions.
+      // The server checks card.claim and assignee_id in the update itself.
+      await callTool({ ...connection, purpose: 'agent' }, 'release_card', { project_id: projectId, card_id: cardId })
+      // Consume the release event before a new dispatch so the next run
+      // cannot be mistaken for the one that was just released.
+      await this.cycling?.catch(() => undefined)
+      this.needsRefresh = true
+      await this.cycle()
+      return this.outcome(true, this.connection.state === 'ok'
+        ? '已解除指派，卡片保留在原列表。' : '已解除指派，請重新整理看板。')
+    } catch (error) {
+      if (error instanceof FixlyError && error.kind === 'auth') {
+        return this.outcome(false, '請在 Fixly「我的 API Key」確認金鑰有效並啟用 MCP 共用。')
+      }
+      return this.outcome(false, '無法確認解除指派，請重新整理並檢查認領權限。')
+    } finally {
+      this.starting.delete(key)
+      this.publish()
+    }
+  }
+
+  private async startCard(projectId: unknown, cardId: unknown, manual?: ManualCard): Promise<Outcome> {
+    await this.settle()
+    const result = await this.startCardNow(projectId, cardId, manual)
     const project = positiveId(projectId)
     const card = positiveId(cardId)
     if (result.ok && project !== null && card !== null) await this.dequeue(project, card)
@@ -1093,7 +1159,7 @@ class FixlyWorker {
   }
 
   /** Starts a card at once; `retry` means it can be tried again later (its folder is busy). */
-  private async startCardNow(projectId: unknown, cardId: unknown): Promise<{ ok: boolean; message: string | null; retry: boolean }> {
+  private async startCardNow(projectId: unknown, cardId: unknown, manual?: ManualCard): Promise<{ ok: boolean; message: string | null; retry: boolean }> {
     const fail = (message: string, retry = false) => ({ ok: false, message, retry })
     const fixlyProject = positiveId(projectId)
     const card = positiveId(cardId)
@@ -1112,20 +1178,20 @@ class FixlyWorker {
       // Read the list again: the card may have been claimed since the panel drew it.
       const project = this.projects.find(item => item.id === fixlyProject)
       if (!project) return fail('請先完成 Fixly 連線設定。')
-      const board = await listBoardCards(connection, project)
-      if (this.stopped || connection.origin !== this.config.origin || connection.token !== this.token ||
-          this.mapping[String(fixlyProject)] !== target) return fail('請先完成 Fixly 連線設定。')
-      this.cards.set(fixlyProject, board)
-      const summary = board.open.find((item) => item.id === card && canAssign(item))
+      const summary = manual
+        ? await this.manualCard(connection, fixlyProject, card, manual)
+        : (await this.readBoard(connection, project))?.open.find(item => item.id === card && canAssign(item))
+      if (this.mapping[String(fixlyProject)] !== target) return fail('請先完成 Fixly 連線設定。')
       if (!summary) {
         this.publish()
-        return fail('這張卡片已被認領、已結案或不存在。')
+        return fail(manual ? '卡片狀態已變更，請重新整理。' : '這張卡片已被認領、已結案或不存在。')
       }
       // Recognise this card's agent launch, which may come after setup runs.
       const settings = copySettings(this.settingsFor(fixlyProject))
+      if (manual && !settings.bot) return fail('請先選擇 Bot。')
       if (settings.bot) {
         if (this.activeCount() > this.config.maxAgents) return fail('已達同時處理上限，請稍後再試。', true)
-        return await this.startBot(connection, target, fixlyProject, summary, settings.bot, settings.finish)
+        return await this.startBot(connection, target, fixlyProject, summary, settings.bot, settings.finish, manual)
       }
       const launch: Launch = {
         settings,
@@ -1523,8 +1589,35 @@ class FixlyWorker {
     }
   }
 
+  private async openChat(projectId: number, cardId: number): Promise<Outcome> {
+    const run = this.findRun(projectId, cardId)
+    const cli = orcaCli()
+    try {
+      if (!run?.chat || !cli) throw new Error('No stored chat')
+      await openBotChat(cli, run.chat.lead, run.chat.subject)
+      return this.outcome(true, null)
+    } catch {
+      return this.outcome(false, '找不到唯一對應的 Bot 對話，請到 Orca 的 Bot 分頁查看。')
+    }
+  }
+
+  private async interrupt(projectId: number, cardId: number, startedAt: number): Promise<Outcome> {
+    await this.settle()
+    const run = this.findRun(projectId, cardId)
+    if (!run?.botStatus || run.startedAt !== startedAt || run.state === 'done' ||
+        run.botStatus === 'pending' || this.starting.has(runKey(projectId, cardId))) {
+      return this.outcome(false, '卡片狀態已變更，請重新整理。')
+    }
+    run.state = 'done'
+    run.botStatus = 'stopped'
+    await this.saveRuns()
+    this.publish()
+    return this.outcome(true, '已標記中斷，可回到卡片重新派送。')
+  }
+
   private async forgetRun(projectId: unknown, cardId: unknown): Promise<Outcome> {
     const run = this.findRun(projectId, cardId)
+    if (run?.botStatus && run.state !== 'done') return this.outcome(false, '請先確認 Bot 已停止並標記中斷。')
     if (run) {
       delete this.runs[runKey(run.projectId, run.cardId)]
       await this.saveRuns()
@@ -1680,8 +1773,8 @@ class FixlyWorker {
         projectId: run.projectId,
         cardId: run.cardId,
         key: run.key ?? listed?.key ?? null,
-        ...(run.botStatus ? { botStatus: run.botStatus } : {}),
-        claimed: listed ? Boolean(listed.assignee) : run.botStatus ? Boolean(run.claimant) : board ? true : null,
+        ...(run.botStatus ? { botStatus: run.botStatus, hasChat: Boolean(run.chat) } : {}),
+        claimed: run.botStatus ? Boolean(run.claimant) : listed ? Boolean(listed.assignee) : board ? true : null,
         blocked: Boolean(run.blocked),
         title: run.title,
         workspaceId: run.workspaceId,

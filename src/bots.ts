@@ -88,6 +88,16 @@ export function botBrief(route: BotRoute, target: BotTarget, origin: string, pro
   ].join('\n')
 }
 
+/** Match the specific handoff, never the latest chat of a busy bot. */
+export async function openBotChat(cli: CliRun, lead: string, subject: string): Promise<void> {
+  if (!botId(lead) || !subject) throw new Error('Invalid handoff')
+  const result = await cli(['bot', 'chats', '--environment', 'local', '--bot', lead, '--all'], 20_000)
+  const matches = record(result) && Array.isArray(result.chats)
+    ? result.chats.filter(row => record(row) && row.title === subject) : []
+  if (matches.length !== 1 || !botId(matches[0].id)) throw new Error('No unique chat')
+  await cli(['bot', 'chats', 'open', matches[0].id, '--environment', 'local', '--bot', lead, '--focus'], 20_000)
+}
+
 // The worker has no agent session. Give this handoff its own temporary
 // local sender, independent of the target host. No shell commands are sent.
 export async function handOff(cli: CliRun, workspace: string, lead: string, subject: string, brief: string,

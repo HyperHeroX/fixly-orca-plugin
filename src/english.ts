@@ -1,5 +1,13 @@
 // Only translate plugin diagnostics. Leave project names, card text and upstream details intact.
 const messages: Record<string, string> = {
+  '卡片狀態已變更，請重新整理。': 'The card changed. Refresh before trying again.',
+  '請先選擇 Bot。': 'Select a bot first.',
+  '已解除指派，請重新整理看板。': 'Claim released. Refresh the board.',
+  '已解除指派，卡片保留在原列表。': 'Claim released. The card stayed in its list.',
+  '無法確認解除指派，請重新整理並檢查認領權限。': 'Could not confirm release. Refresh and check your claim permission.',
+  '找不到唯一對應的 Bot 對話，請到 Orca 的 Bot 分頁查看。': 'Could not identify a unique bot chat. Check the Bots tab in Orca.',
+  '已標記中斷，可回到卡片重新派送。': 'Marked interrupted. You can retry from the card.',
+  '請先確認 Bot 已停止並標記中斷。': 'Check the bot stopped and mark the run interrupted first.',
   '請檢查主控 Bot 與協作成員，成員不得重複。': 'Select a lead and distinct team members.',
   '無法取得本機 Bot 清單，請檢查 Orca CLI。': 'Could not load local bots. Check the Orca CLI.',
   '選定的 Bot 已暫停或不存在，請重新選擇。': 'A selected bot is paused or missing. Choose another bot.',
@@ -10,7 +18,7 @@ const messages: Record<string, string> = {
   '請先選擇 Bot，群組至少需要一位協作成員。': 'Choose a bot. Teams require at least one collaborator.',
   '已達同時處理上限，請稍後再試。': 'All processing slots are busy. Try again later.',
   '資料夾正在處理其他卡片。': 'Another card is being handled in this folder.',
-  '無法確認 Bot 派送結果。請檢查 Bot 對話與工作區，確認尚未接手再移除紀錄重試。': 'Delivery unconfirmed. Check the bot chat and workspace before removing the record and retrying.',
+  '無法確認 Bot 派送結果。請檢查 Bot 對話與工作區，確認已停止後再標記中斷並重試。': 'Delivery unconfirmed. Check the bot chat and workspace before marking it interrupted and retrying.',
   '無法確認這台主機的 Fixly MCP 已清除。': 'Could not verify Fixly MCP cleanup on this host.',
   '正在清理 Fixly MCP。': 'Fixly MCP cleanup is in progress.',
   '請在 Fixly「我的 API Key」確認金鑰有效並啟用 MCP 共用。': 'Check that your key is active and enable MCP sharing under My API keys in Fixly.',
