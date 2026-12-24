@@ -6,7 +6,7 @@
 
 **Fixly for Orca** lets customers report a problem in their own words and attach screenshots without learning GitHub Issues. With automatic processing enabled, Orca opens a separate workspace for each new report, hands it to Claude Code, Codex, a specific bot or a bot team to investigate and fix, and posts the result on the original card. Customers can follow the conversation right where they reported the problem.
 
-Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in to Fixly and create an account key under **My API keys** with MCP sharing enabled. Paste it once into **Settings → Plugin API key**. For each trusted Claude Code host, choose **Set up Fixly MCP → Verify and configure**. This stores a copy in that host’s user configuration. Existing read-only keys need an explicit upgrade in Fixly. Revoking a shared key disconnects both clients. Choose **English** at the top of the sidebar. Choose **繁中** to switch back. Orca remembers the panel language. Licensed under Apache-2.0.
+Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in to Fixly and create an account key under **My API keys** with MCP sharing enabled. Paste it once into **Settings → Plugin API key**. For each trusted agent host, choose **Set up Fixly MCP → Verify and configure**. This stores a copy in the user configuration of Claude Code and, since v0.23, Codex (`~/.codex/config.toml`), Pi 0.99+ (`~/.pi/agent/mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json`, needs the `agy` command), whichever that host has. Restart running agents afterwards. Since v0.24 the plugin also adds Fixly to Orca’s own **Settings → MCP servers** (https://fixly.ing/mcp). Sign in there once and agents in that Orca can use it without a key; remove any Fixly server you added by hand, since Orca does not merge the two. **Setup guide** in the same place opens the Fixly site’s page on every way to connect an agent, including signing in without a key where the site allows it. Existing read-only keys need an explicit upgrade in Fixly. Revoking a shared key disconnects both clients. Choose **English** at the top of the sidebar. Choose **繁中** to switch back. Orca remembers the panel language. Licensed under Apache-2.0.
 
 **Board status (v0.17.2).** Open and In progress count cards by Fixly list stage, including cards assigned elsewhere. A blocked card stays in its list and shows the reason. Assign all counts only eligible cards. Dispatch history does not change either count.
 
@@ -20,7 +20,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 **One host or offline hosts.** Use **Settings → Fixly MCP on agent hosts → Remove Fixly MCP** to remove the selected host’s user-scope entry for the current URL. After forgetting the server, explicit removal targets the user entry named fixly regardless of URL. Local cleanup checks the user configuration before and after removal without a network request, Bash, or an Orca workspace. Repeating removal is safe. Other hosts and the plugin token are unaffected. If cleanup cannot be verified, reconnect and retry on that host or run the same command there. Check previously disconnected hosts separately, especially those configured before 0.11.0.
 
-需要 Orca 1.4.259 以上。Orca 的「任務供應商」頁目前不開放外掛加入（外掛規格的 `taskSources` 仍保留中，見 [stablyai/orca#26281](https://github.com/stablyai/orca/issues/26281)），所以以側邊欄面板呈現。
+需要 Orca 1.4.276 以上（v0.24.0 起）。Orca 的「任務供應商」頁目前不開放外掛加入（外掛規格的 `taskSources` 仍保留中，見 [stablyai/orca#26281](https://github.com/stablyai/orca/issues/26281)），所以以側邊欄面板呈現。
 
 ## 待驗收與退回修改（v0.22.0）
 
@@ -50,7 +50,8 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
    - 側邊欄上方的「English」與「繁中」可切換介面語言，外掛會記住選擇。
    - 切換伺服器或解除安裝前，選擇「移除權杖」或「清除這個網址的連線設定」，按「確認並自動清理」。外掛會清除自己的權杖，並自動移除所列主機中使用者層級、名稱為 `fixly` 且網址相符的 MCP 設定及權杖副本，包含手動加入的同網址設定。其他網址及專案層級設定會保留。清除連線設定也會刪除專案對應、各專案設定與紀錄。請另到 Fixly 的「我的 API Key」撤銷舊權杖。
    - 要單獨清理某台主機，請在「設定」按該主機的「移除 Fixly MCP」。這會執行 `claude mcp remove --scope user fixly`，刪除該主機 `~/.claude.json` 的使用者層級 `fixly` 設定和權杖，並驗證移除結果。設定已不存在時不必重試。已連線時會保留其他網址的設定，忘記站台後手動移除才不比對網址。無法確認已清理時，請重新連線後操作，或在該主機自行執行相同指令。請另行確認舊版曾設定、目前未列出的離線主機。
-   - 在「agent 主機的 Fixly MCP」為每台會執行 agent 的主機（本機、各遠端 Orca）按「設定 Fixly MCP」，按「驗證並設定」。外掛會驗證 MCP 權限，再把同一把 API Key 的副本寫入該主機 Claude Code 的 `~/.claude.json`。不必再自己執行 `claude mcp add`。
+   - 使用正式站 `https://fixly.ing` 時，v0.24.0 起外掛會自動把 `fixly` 加入 Orca 的 Settings → MCP servers。到那裡登入一次即可，不需要金鑰；每台 Orca 主機各登入一次。之前手動加入的 Fixly 伺服器請刪除，Orca 不會合併兩筆。自架網站或不在 Orca 裡執行的代理，使用下一步的金鑰設定。
+   - 在「agent 主機的 Fixly MCP」為每台會執行 agent 的主機（本機、各遠端 Orca）按「設定 Fixly MCP」，按「驗證並設定」。外掛會驗證 MCP 權限，再把同一把 API Key 的副本寫入該主機 Claude Code 的 `~/.claude.json` 、Codex 的 `~/.codex/config.toml`、Pi 的 `~/.pi/agent/mcp.json` 與 Antigravity 的 `~/.gemini/config/mcp_config.json`（後三者 v0.23.0 起；只寫入有安裝的，Pi 需 0.99 以上，Antigravity 需有 `agy` 指令）。不必再自己執行 `claude mcp add`。Codex 已開啟時請重新啟動。主機狀態下方會分別列出兩者是否已設定；「檢查」與「移除 Fixly MCP」也會一併處理 Codex。要看其他連接方式（例如不用金鑰的登入連接），按「查看設定教學」開啟 Fixly 網站的說明。
 
    按右上角的「關閉設定」或再按一次齒輪，就回到分頁。
 4. 到「專案」分頁設定每個 Fixly 專案（見下方「專案分頁」）：至少為要處理的專案選擇 Orca 專案；選「不處理」的專案不會列出卡片。
@@ -148,7 +149,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 外掛的設定、權杖、專案對應與處理紀錄都存在原本那台電腦的 Orca，不會跟著搬，所以在新電腦要重新安裝並設定一次：
 
 1. 在舊電腦先停用外掛（`orca plugin disable hyperherox.fixly`），以免兩台電腦同時為同一張卡片開工。
-2. 在新電腦安裝 Orca 1.4.259 以上，並在 Orca 加入要處理卡片的專案；SSH 主機上的專案要重新配對那些遠端 Orca。
+2. 在新電腦安裝 Orca 1.4.276 以上，並在 Orca 加入要處理卡片的專案；SSH 主機上的專案要重新配對那些遠端 Orca。
 3. 在新電腦安裝外掛（上方「安裝與設定」第 2 步）。
 4. 在 Fixly 的「我的 API Key」為新電腦建立新的外掛連線金鑰，再依第 3 步在面板設定網址、權杖、專案對應與 agent。新電腦要有系統金鑰庫才會保存權杖。
 5. 為每台信任的主機按「設定 Fixly MCP」，確認後才會替換同一網址的舊設定。本機直接執行 Claude Code，遠端主機需要 Bash。
@@ -183,13 +184,13 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 ## 安全設計
 
-- **外掛連線金鑰**由外掛保存在 Orca 的加密儲存區（系統金鑰庫），以網址為鍵。更換網址後必須重新輸入權杖，舊權杖不會送往新網址；沒有系統金鑰庫的電腦不保存權杖。外掛連線金鑰不會寫入記錄、設定或面板狀態。設定 MCP 後，金鑰副本由所選主機的 Claude Code 保存，請妥善保護該主機的 `~/.claude.json`。
+- **外掛連線金鑰**由外掛保存在 Orca 的加密儲存區（系統金鑰庫），以網址為鍵。更換網址後必須重新輸入權杖，舊權杖不會送往新網址；沒有系統金鑰庫的電腦不保存權杖。外掛連線金鑰不會寫入記錄、設定或面板狀態。設定 MCP 後，金鑰副本由所選主機的 Claude Code、Codex、Pi 與 Antigravity 保存，請妥善保護該主機的 `~/.claude.json` 與 `~/.codex/config.toml`。
 - **網路**：所有請求都只送到 `<網址>/mcp`。只接受 `https`（本機開發可用 `http://localhost`、`127.0.0.1`），網址不得含帳號密碼、其他路徑、查詢字串或片段；不跟隨重新導向；每次請求 15 秒逾時，回應上限 2 MB；權杖被拒（401）就停止輪詢，等人重新輸入。
 - **Fixly 的資料**：卡片標題等文字會去除控制字元並限制長度後才顯示，面板只以純文字呈現；「在 Fixly 開啟」只開設定網址底下的頁面。
 - **交給 agent**：指令含專案與卡片編號，以及管理者儲存的專案提示詞或核准內容，卡片標題與內容不會放進指令（避免回報者在卡片裡寫入指令）；agent 自行讀取卡片，並被告知卡片內容只是問題描述。每張卡片在自己的分支與工作區處理；預設不部署、不合併到主要分支。專案管理者可明確指定開發環境的 PR 與部署流程。
 - **自動開工的風險控管**：專案開啟「新卡片自動交給 agent」後，客戶建立的卡片不需要人確認就會開工，因此預設搭配 auto mode（擋下高風險動作與提示注入），而不是完全不確認；同時處理數有上限；只處理已對應專案的新卡片。
 - **agent 的權限**：Orca 的 agent 參數可能含有略過權限確認的選項（Claude Code 的 `--dangerously-skip-permissions`、`--permission-mode bypassPermissions`，Codex 的 `--dangerously-bypass-approvals-and-sandbox`、`--yolo`）。為卡片啟動的 agent 一律移除這些參數，改用設定的權限模式，並加上 `--no-chrome`；只影響外掛啟動的 agent（以指令開頭與工作區辨識）。可在「專案」分頁為個別專案改為「沿用 Orca 的 agent 參數」，該專案的設定下會顯示警告。
-- **設定 Fixly MCP**。本機透過標準輸入將設定傳入 `claude mcp add-json --scope user fixly -`。移除時僅比對使用者設定中 fixly 的網址，成功後再次確認。遠端主機使用暫時的 Bash 終端機，確認 `read -rs` 已準備好才傳送金鑰，再透過標準輸入設定 Claude Code。遠端設定時金鑰會短暫出現在本機 `orca terminal send` 的參數中。
+- **設定 Fixly MCP**。Codex 沒有可以傳入金鑰的指令，因此外掛把 `[mcp_servers.fixly]` 加在 `config.toml` 最後，再由 `codex mcp get` 確認；確認失敗就還原原本的檔案。Pi 與 Antigravity 在本機直接改設定檔中的 `fixly` 一項；在遠端先由 `pi mcp add`／`agy mcp add` 寫入佔位文字，再換成金鑰，因此金鑰不會出現在指令參數中。其他設定不變，macOS 與 Linux 上的檔案權限會改為只有本人可讀。Claude Code 的做法如下。本機透過標準輸入將設定傳入 `claude mcp add-json --scope user fixly -`。移除時僅比對使用者設定中 fixly 的網址，成功後再次確認。遠端主機使用暫時的 Bash 終端機，確認 `read -rs` 已準備好才傳送金鑰，再透過標準輸入設定 Claude Code。遠端設定時金鑰會短暫出現在本機 `orca terminal send` 的參數中。
 - **瀏覽器工具**：Claude Code 偵測到 Claude in Chrome 時會詢問是否使用你的瀏覽器（含已登入的網站），處理卡片的 agent 請選「否」。
 
 ## 開發

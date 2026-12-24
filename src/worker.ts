@@ -63,7 +63,6 @@ import type {
 } from './protocol.ts'
 import {
   activateRemoteWorkspace,
-  checkFixlyMcp,
   cliRunner,
   codexModels,
   createRemoteWorktree,
@@ -73,14 +72,14 @@ import {
   remoteAgentStates,
   RemoteError,
   remoteTerminalOpen,
-  setupFixlyMcp,
-  removeFixlyMcp,
   startRemoteTerminal,
   workspaceSelector,
   type CliRun,
   type McpCheck
 } from './remote.ts'
 
+import { everyAgent } from './codex-mcp.ts'
+import { remoteAgents } from './host-agents.ts'
 import { localMcp, type LocalMcp } from './local-mcp.ts'
 
 let localClient = localMcp
@@ -1626,11 +1625,7 @@ class FixlyWorker {
     const project = this.remoteList.find((item) => hostOf(item.hostId) === host)
     const workspace = project && await projectWorkspace(cli, env, project.id, project.path)
     if (!workspace) throw new RemoteError('這台主機上沒有可以執行設定的工作區。')
-    return {
-      remove: url => removeFixlyMcp(cli, env, workspace, url),
-      check: url => checkFixlyMcp(cli, env, workspace, url),
-      setup: (url, token) => setupFixlyMcp(cli, env, workspace, url, token)
-    }
+    return everyAgent(await remoteAgents(cli, env, workspace))
   }
 
   private async mcp(host: unknown, action: 'check' | 'setup' | 'remove', targetOrigin?: unknown): Promise<Outcome> {
@@ -1685,7 +1680,7 @@ class FixlyWorker {
     const messages: Record<McpCheck['status'], string> = {
       ok: setup ? '已設定 Fixly MCP，連線正常。' : 'Fixly MCP 連線正常。',
       failed: `Fixly MCP 已設定，但連不上 Fixly（${result.detail ?? '未知原因'}）。請確認這台主機能連到 ${origin}。`,
-      missing: '這台主機的 Claude Code 還沒有設定 Fixly MCP。',
+      missing: '這台主機還有 agent 沒有設定 Fixly MCP。',
       other: 'Fixly MCP 指向其他站台，已保留原設定。'
     }
     return this.outcome(result.status === 'ok', messages[result.status])

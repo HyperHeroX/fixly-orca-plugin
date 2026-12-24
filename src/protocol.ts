@@ -146,7 +146,7 @@ export interface OrcaProjectOption {
   label: string
 }
 
-/** A host agents run on, and whether its Claude Code can reach Fixly through MCP. */
+/** A host agents run on, and whether its agents can reach Fixly through MCP. */
 export interface HostView {
   /** `local`, or `runtime:<environment id>` for a remote Orca server. */
   key: string
@@ -221,9 +221,9 @@ declare module 'orca' {
     'fixly.interrupt': { input: { projectId: number; cardId: number; startedAt: number }; output: Outcome }
     /** Queues every waiting card of a project; they start as agent slots free up. */
     'fixly.startAll': { input: { projectId: number }; output: Outcome }
-    /** Checks whether Claude Code on a host has a working Fixly MCP server. */
+    /** Checks whether the agents on a host have a working Fixly MCP server. */
     'fixly.mcpCheck': { input: { host: string }; output: Outcome }
-    /** Sets up the Fixly MCP server for Claude Code on a host, with a separate agent token. */
+    /** Sets up the Fixly MCP server for Claude Code, Codex, Pi and Antigravity, whichever the host has, with the plugin's key. */
     'fixly.mcpSetup': { input: { host: string; origin: string }; output: Outcome }
     /** Removes only the selected host's user-scope fixly entry. */
     'fixly.mcpRemove': { input: { host: string }; output: Outcome }

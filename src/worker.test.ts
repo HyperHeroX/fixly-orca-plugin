@@ -998,7 +998,7 @@ test('clearing credentials cleans local and remote entries and reports unreachab
         created.push(args)
         return { terminal: { handle: args.includes('--environment') ? 'remote' : 'local' } }
       }
-      if (verb === 'read') return { terminal: { tail: [args.includes('--environment') ? 'FIXLY-MCP Other' : 'FIXLY-MCP Removed', 'FIXLY-MCP-END'] } }
+      if (verb === 'read') return { terminal: { tail: [created.length % 2 ? 'FIXLY-MCP Claude' : 'FIXLY-MCP Other', 'FIXLY-MCP-END'] } }
       if (verb === 'close') { closed.push(args); return {} }
       throw new Error('unexpected terminal command')
     }
@@ -1032,10 +1032,11 @@ test('clearing credentials cleans local and remote entries and reports unreachab
   assert.equal(forgotten.state.server, null)
   assert.equal(forgotten.cleanup?.removed, 1)
   assert.equal(mock.data().storage[key], undefined)
-  assert.equal(created.length, 2)
-  assert.equal(closed.length, 2)
-  assert.equal(created.filter(args => args.includes(ENV)).length, 2)
-  for (const args of created) {
+  // Each time: which agents the host has, then the one it has.
+  assert.equal(created.length, 4)
+  assert.equal(closed.length, 4)
+  assert.equal(created.filter(args => args.includes(ENV)).length, 4)
+  for (const args of created.filter((_, index) => index % 2)) {
     const script = args[args.indexOf('--command') + 1]
     assert.ok(script.includes('Scope: User config') && script.includes('URL: ' + ORIGIN + '/mcp'))
     assert.ok(script.includes('claude mcp remove --scope user fixly'))

@@ -657,7 +657,7 @@ function HostRow(host: HostView, working: boolean, hasToken: boolean) {
         </Row>
         {draft?.host === host.key && draft.origin === origin && hasToken ? (
           <Stack gap="xs">
-            <Text size="sm">{t(`將外掛的 API Key 寫入「${label}」的 Claude Code 使用者設定，讓代理依你的專案權限操作卡片。`, `Save the plugin API key in Claude Code’s user settings on ${label} so agents can work on cards with your project permissions.`)}</Text>
+            <Text size="sm">{t(`將外掛的 API Key 寫入「${label}」上 Claude Code、Codex、Pi 與 Antigravity 的使用者設定（有安裝的才寫入），讓代理依你的專案權限操作卡片。`, `Save the plugin API key in the user settings of Claude Code, Codex, Pi and Antigravity on ${label}, whichever are installed, so agents can work on cards with your project permissions.`)}</Text>
             <Row gap="xs">
               <Button size="sm" variant="ghost" onPress={() => set(setupTarget, null)}>{t('取消', 'Cancel')}</Button>
               <Button size="sm" disabled={disabled} onPress={() => hostMcp(host.key, true)}>{t('驗證並設定', 'Verify and configure')}</Button>
@@ -1099,8 +1099,19 @@ function SettingsView(current: PanelState) {
       ) : null}
       {read(busy) === 'cleanup' ? <Spinner label={t('正在清理 Fixly MCP…', 'Cleaning up Fixly MCP…')} /> : null}
       <Heading level={3}>{t('agent 主機的 Fixly MCP', 'Fixly MCP on agent hosts')}</Heading>
+      {current.server === 'https://fixly.ing' ? (
+        <Callout title={t('用登入連接，不需金鑰', 'Connect by signing in, no key needed')}>
+          <Text size="sm">{t('外掛已把 fixly 加入這台 Orca 的 MCP servers。到 Orca 的 Settings → MCP servers 登入一次，Orca 裡的代理開新對話後就能使用。已經登入的代理不必再做下面的設定。', 'The plugin added fixly to this Orca’s MCP servers. Sign in once under Settings → MCP servers in Orca; agents in Orca can use it from their next chat. Agents connected this way do not need the setup below.')}</Text>
+        </Callout>
+      ) : null}
       <Text muted size="sm">{t('使用同一把 API Key。若原本只有唯讀權限，請先到 Fixly「我的 API Key」啟用 MCP 共用。只在信任的主機上設定。', 'Use the same API key. For read-only keys, first enable MCP sharing under My API keys in Fixly. Only configure trusted hosts.')}</Text>
       {current.hosts.map((host) => HostRow(host, working || serverValue !== current.serverInput, current.hasToken))}
+      {current.server ? (
+        <Row gap="xs" align="center" wrap>
+          <Button size="sm" variant="outline" onPress={() => openInFixly(`${current.server}/guide/mcp`)}>{t('查看設定教學', 'Setup guide')}</Button>
+          <Text muted size="sm">{t('在 Fixly 網站查看各代理的其他連接方式。', 'See other ways to connect each agent on the Fixly site.')}</Text>
+        </Row>
+      ) : null}
       <Text muted size="sm">{t('各 Fixly 專案的 Orca 專案、agent、模型與權限在「專案」分頁設定。', 'Choose the Orca project, agent, model and permissions for each Fixly project in Projects.')}</Text>
     </Stack>
   )

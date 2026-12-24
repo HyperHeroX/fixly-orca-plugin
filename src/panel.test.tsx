@@ -469,20 +469,32 @@ test('the gear button opens the connection settings in place of the tabs, and cl
   assert.deepEqual(view.refusals, [])
 })
 
+test('only the official site says the plugin added it to the MCP servers of Orca', async () => {
+  const text = '外掛已把 fixly 加入這台 Orca 的 MCP servers。到 Orca 的 Settings → MCP servers 登入一次，Orca 裡的代理開新對話後就能使用。已經登入的代理不必再做下面的設定。'
+  for (const server of ['https://fixly.ing', 'https://fixly.test']) {
+    view = await mount(panel, { host: mockHost({ requests: { 'fixly.state': () => sampleState({ server, serverInput: server }) } }) })
+    await view.press({ role: 'button', label: '設定' })
+    assert.equal(Boolean(view.find({ text })), server === 'https://fixly.ing')
+  }
+})
+
 test('MCP setup confirms the host and site without requesting a second credential', async () => {
   const requests: unknown[] = []
   const origin = 'https://fixly.test'
   const current = sampleState({ hasToken: true, server: origin, serverInput: origin, hosts: [
     { key: 'local', label: '本機', status: 'unknown', detail: null }
   ] })
-  view = await mount(panel, { host: mockHost({ requests: {
+  const guideHost = mockHost({ requests: {
     'fixly.state': () => current,
     'fixly.mcpSetup': input => {
       requests.push(input)
       return { ok: true, state: current, message: null }
     }
-  } }) })
+  } })
+  view = await mount(panel, { host: guideHost })
   await view.press({ role: 'button', label: '設定' })
+  await view.press({ role: 'button', text: '查看設定教學' })
+  assert.deepEqual(guideHost.calls.filter(call => call.method === 'shell.openExternal').map(call => call.params), [{ url: `${origin}/guide/mcp` }])
   await view.press({ role: 'button', text: '設定 Fixly MCP' })
   assert.ok(!view.find({ label: 'AI 代理權杖', type: 'Input' }))
   assert.deepEqual(requests, [])

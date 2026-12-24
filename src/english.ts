@@ -65,7 +65,14 @@ const messages: Record<string, string> = {
   '已設定 Fixly MCP，連線正常。': 'Fixly MCP set up and connected.',
   'Fixly MCP 連線正常。': 'Fixly MCP is connected.',
   '未知原因': 'Unknown reason',
-  '這台主機的 Claude Code 還沒有設定 Fixly MCP。': 'Claude Code on this host has no Fixly MCP entry.',
+  '這台主機還有 agent 沒有設定 Fixly MCP。': 'An agent on this host has no Fixly MCP entry.',
+  '這台主機找不到 Claude Code、Codex、Pi 或 Antigravity。': 'Claude Code, Codex, Pi and Antigravity were not found on this host.',
+  '無法設定 Codex，已還原原本的設定檔。': 'Could not configure Codex. Its settings file was restored.',
+  '無法讀取 Codex 的使用者層級 Fixly 設定。': 'Could not read Codex’s user-scope Fixly entry.',
+  '無法設定 Pi，已還原原本的設定檔。': 'Could not configure Pi. Its settings file was restored.',
+  '無法讀取 Pi 的使用者層級 Fixly 設定。': 'Could not read Pi’s user-scope Fixly entry.',
+  '無法設定 Antigravity，已還原原本的設定檔。': 'Could not configure Antigravity. Its settings file was restored.',
+  '無法讀取 Antigravity 的使用者層級 Fixly 設定。': 'Could not read Antigravity’s user-scope Fixly entry.',
   '找不到這張卡片的工作區紀錄。': 'No workspace found for this card.',
   '找不到 Orca CLI，無法開啟遠端工作區。': 'Orca CLI is required to open remote workspaces.',
   '已請遠端 Orca 開啟這個工作區。': 'Asked remote Orca to open the workspace.',
@@ -112,17 +119,27 @@ const messages: Record<string, string> = {
   '思考能力設定不正確。': 'Invalid reasoning effort.'
 }
 
+// How each agent on a host is doing, as src/codex-mcp.ts words it.
+const agentWords: Record<string, string> = { 已設定: 'set up', '連不上 Fixly': 'cannot reach Fixly', 未設定: 'not set up', 指向其他網址: 'different URL' }
+
 export function englishMessage(text: string): string {
   if (Object.prototype.hasOwnProperty.call(messages, text)) return messages[text]
+  if (/^(Claude Code|Codex|Pi|Antigravity)：/.test(text)) {
+    return text.split('；').map((part) => {
+      const [name, state] = part.split('：')
+      return `${name}: ${agentWords[state] ?? messages[state] ?? state}`
+    }).join('; ')
+  }
   const mcp = /^無法(設定|移除|檢查) Fixly MCP：(.+)$/.exec(text)
   if (mcp) {
     const action = mcp[1] === '移除' ? 'remove' : mcp[1] === '設定' ? 'set up' : 'check'
-    const detail = Object.prototype.hasOwnProperty.call(messages, mcp[2]) ? messages[mcp[2]] : mcp[2]
+    const detail = englishMessage(mcp[2])
     return `Could not ${action} Fixly MCP. ${detail}`
   }
   return text
     .replace(/^已排入 (\d+) 張卡片，最多同時 (\d+) 個 agent 處理。$/, 'Queued $1 cards. Up to $2 agents can run at once.')
-    .replace(/^Fixly MCP 已設定，但連不上 Fixly（(.*)）。請確認這台主機能連到 (.*)。$/, 'Fixly MCP is configured but cannot connect ($1). Check access to $2.')
+    .replace(/^Fixly MCP 已設定，但連不上 Fixly（(.*)）。請確認這台主機能連到 (.*)。$/, (_, detail: string, origin: string) =>
+      `Fixly MCP is configured but cannot connect (${englishMessage(detail)}). Check access to ${origin}.`)
     .replace(/^Fixly 回應錯誤（HTTP (\d+)）。$/, 'Fixly returned HTTP $1.')
     .replace(/^Fixly 回報錯誤：/, 'Fixly error: ')
     .replace(/^遠端 Orca 無法建立工作區或啟動 agent：/, 'Remote Orca could not create a workspace or start an agent. ')

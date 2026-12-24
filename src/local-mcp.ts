@@ -5,6 +5,8 @@ import { execFile } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { everyAgent, localCodex, type AgentMcp } from './codex-mcp.ts'
+import { ANTIGRAVITY, localJson, PI } from './json-mcp.ts'
 import { readMcpLines, RemoteError, type McpCheck } from './remote.ts'
 
 export interface LocalMcp {
@@ -27,9 +29,9 @@ async function endpoint(): Promise<string | null> {
   throw new RemoteError('無法讀取 Claude Code 的使用者層級 Fixly 設定。')
 }
 
-function claude(args: string[], input?: string): Promise<string[]> {
+function claude(args: string[], input?: string, whole = ['mcp', ...args]): Promise<string[]> {
   return new Promise((resolve, reject) => {
-    const child = execFile(process.platform === 'win32' ? 'claude.exe' : 'claude', ['mcp', ...args], {
+    const child = execFile(process.platform === 'win32' ? 'claude.exe' : 'claude', whole, {
       cwd: homedir(), windowsHide: true, timeout: 12_000, maxBuffer: 256 * 1024, encoding: 'utf8'
     }, (error, stdout) => {
       // Neither raw output (which includes headers) nor exceptions leave this function.
@@ -40,7 +42,13 @@ function claude(args: string[], input?: string): Promise<string[]> {
   })
 }
 
-export const localMcp: LocalMcp = {
+const localClaude: AgentMcp = {
+  name: 'Claude Code',
+  async present() {
+    // An unreadable file is no proof of absence: let the action report it.
+    if (await endpoint().catch(() => '') !== null) return true
+    return claude([], undefined, ['--version']).then(() => true, () => false)
+  },
   async check(url) {
     const current = await endpoint()
     if (!current) return { status: 'missing', detail: null }
@@ -63,3 +71,6 @@ export const localMcp: LocalMcp = {
     return this.check(url)
   }
 }
+
+/** The agents on this computer, whichever are installed. */
+export const localMcp = everyAgent([localClaude, localCodex, localJson(PI), localJson(ANTIGRAVITY)])
