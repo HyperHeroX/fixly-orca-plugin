@@ -111,6 +111,8 @@ test('all routes give reporters one clear pause note without private diagnostics
       assert.ok(prompt.includes('report_blocked（project_id: 1, card_id: 22）'))
       assert.ok(prompt.includes('不要用 add_comment 重複貼文') && prompt.includes('不要結案'))
       assert.ok(prompt.includes('回報者的語言') && prompt.includes('需要誰回覆什麼'))
+      assert.ok(prompt.indexOf('check_feature_risks') < prompt.indexOf('4. '))
+      assert.ok(prompt.includes('check_feature_risks'))
       assert.ok(prompt.includes('不貼程式碼') && prompt.includes('不要索取密碼'))
       for (const mode of ['single', 'team'] as const) {
         const body = botBrief({ mode, lead: 'owner', members: mode === 'team' ? ['peer'] : [] },

@@ -52,14 +52,19 @@ function safeText(value: unknown, max = 500): string | null {
 }
 
 /** The CLI shipped with the Orca that runs this worker. */
-export function orcaCliPath(): string | null {
-  const dir = path.dirname(process.execPath)
+export function orcaCliPath(runtime = process, exists = existsSync): string | null {
+  const dir = path.dirname(runtime.execPath)
+  const cli = runtime.platform === 'win32' ? 'orca.exe' : 'orca'
+  // Orca 1.4.321 runs plugins from resources/runtime/bun-aot instead of
+  // the desktop executable. Only ascend from that known host layout.
+  const resources = path.dirname(path.dirname(dir))
   const candidates = [
-    process.env.ORCA_CLI_COMMAND,
-    path.join(dir, 'resources', 'bin', process.platform === 'win32' ? 'orca.exe' : 'orca'),
+    runtime.env.ORCA_CLI_COMMAND,
+    dir === path.join(resources, 'runtime', 'bun-aot') ? path.join(resources, 'bin', cli) : null,
+    path.join(dir, 'resources', 'bin', cli),
     path.join(dir, '..', 'Resources', 'bin', 'orca')
   ]
-  return candidates.find((candidate): candidate is string => Boolean(candidate && existsSync(candidate))) ?? null
+  return candidates.find((candidate): candidate is string => Boolean(candidate && exists(candidate))) ?? null
 }
 
 /**
