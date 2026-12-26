@@ -30,6 +30,18 @@ const twoProjects = sampleState({
 
 export default defineCheck({
   unconfigured: {},
+  retryQueue: {
+    requests: { 'fixly.state': () => sampleState({
+      projects: [{ ...connected.projects[0],
+        settings: sampleSettings({ bot: { mode: 'single', lead: 'lead', members: [] } }),
+        cards: [
+          { ...connected.projects[0].cards[0], queued: true, failure: { attempts: 1, automatic: true, reason: '無法取得本機 Bot 清單，請檢查 Orca CLI。' } },
+          { ...connected.projects[0].cards[0], id: 5, queued: true, sending: true },
+          { ...connected.projects[0].cards[0], id: 6, queued: true, failure: { attempts: 1, automatic: false, reason: '已有這張卡片的工作區，請確認原工作是否結束。' } }
+        ]
+      }]
+    }) }
+  },
   team: {
     requests: { 'fixly.state': () => sampleState({
       bots: [{ id: 'lead', name: 'Lead', paused: false }, { id: 'peer', name: 'Reviewer', paused: false }],

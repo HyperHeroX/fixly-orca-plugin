@@ -29,6 +29,8 @@ export interface QueueCard {
   dispatched?: boolean
   /** Waiting for a free agent slot, to be started automatically. */
   queued: boolean
+  sending?: boolean
+  failure?: { reason: string; attempts: number; automatic: boolean }
 }
 
 /** Eligibility is independent of the card's board position. */
@@ -221,6 +223,8 @@ declare module 'orca' {
     'fixly.interrupt': { input: { projectId: number; cardId: number; startedAt: number }; output: Outcome }
     /** Queues every waiting card of a project; they start as agent slots free up. */
     'fixly.startAll': { input: { projectId: number }; output: Outcome }
+    'fixly.retryFailed': { input: { projectId: number }; output: Outcome }
+    'fixly.cancelQueued': { input: { projectId: number; cardId: number }; output: Outcome }
     /** Checks whether the agents on a host have a working Fixly MCP server. */
     'fixly.mcpCheck': { input: { host: string }; output: Outcome }
     /** Sets up the Fixly MCP server for Claude Code, Codex, Pi and Antigravity, whichever the host has, with the plugin's key. */

@@ -350,6 +350,8 @@ function ProgressActions(card: BoardProgress) {
 
 function CardRow(current: PanelState, project: QueueProject, card: QueueCard, disabled: boolean) {
   const pending = read(busy) === `start:${project.projectId}:${card.id}`
+  const uncertain = card.dispatched && current.runs.some(run => run.projectId === project.projectId &&
+    run.cardId === card.id && run.botStatus === 'unknown')
   return (
     <Box key={`card-${project.projectId}-${card.id}`} border radius="md" padding="sm">
       <Stack gap="xs">
@@ -357,8 +359,11 @@ function CardRow(current: PanelState, project: QueueProject, card: QueueCard, di
         <Row gap="xs" wrap align="center">
           {card.blockedReason ? <Badge tone="danger">{t('無法處理', 'Blocked')}</Badge> : null}
           {card.assignee ? <Badge>{isMine(card.assignee, current.connection.login) ? t('已指派給我', 'Assigned to me') : t('已指派', 'Assigned')}</Badge> : null}
-          {card.dispatched ? <Badge tone="accent">{t('已派送', 'Dispatched')}</Badge> : null}
-          {card.queued ? <Badge tone="accent">{t('排隊中', 'Queued')}</Badge> : null}
+          {card.sending ? <Badge tone="accent">{t('派送中', 'Sending')}</Badge>
+            : uncertain ? <Badge tone="warning">{t('派送待確認', 'Check delivery')}</Badge>
+            : card.dispatched ? <Badge tone="accent">{t('已派送', 'Dispatched')}</Badge>
+            : card.failure ? <Badge tone="danger">{t('派送失敗', 'Dispatch failed')}</Badge>
+            : card.queued ? <Badge tone="accent">{t('排隊中', 'Queued')}</Badge> : null}
           {card.listName ? <Badge>{card.listName}</Badge> : null}
           <Text muted size="xs">{cardNumber(card.key, card.id)}</Text>
           {card.created ? <RelativeTime at={card.created} muted /> : null}
@@ -366,11 +371,21 @@ function CardRow(current: PanelState, project: QueueProject, card: QueueCard, di
           {card.comments > 0 ? <Text muted size="xs">{t(`留言 ${card.comments}`, `Comments: ${card.comments}`)}</Text> : null}
         </Row>
         {card.assignee ? <Text muted size="xs">{card.assignee}</Text> : null}
+        {card.failure && !card.sending ? <Stack gap="xs">
+          <Text size="sm">{diagnostic(card.failure.reason)}</Text>
+          <Text muted size="xs">{card.failure.automatic
+            ? t(`已試 ${card.failure.attempts} 次，下次輪詢會重試。`, `Attempts: ${card.failure.attempts}. Retrying on the next poll.`)
+            : t('已暫停自動重試，請先確認原因。', 'Automatic retry paused. Check the cause first.')}</Text>
+        </Stack> : null}
         {card.blockedReason ? Blocker(card.blockedReason) : null}
         {card.blockedReason ? BlockedActions(card.url) : ManualActions(current, project, card)}
         {card.dispatched ? <Button size="sm" variant="outline" onPress={() => set(tab, 'runs')}>{t('查看進度', 'View progress')}</Button> : null}
         <Row gap="xs" wrap>
-          {canAssign(card) ? <Button
+          {card.queued && !card.sending ? <Button size="sm" variant="outline" disabled={Boolean(read(busy))}
+            onPress={() => { void act('cancelQueue', () => plugin.request('fixly.cancelQueued', { projectId: project.projectId, cardId: card.id })) }}>
+            {t('取消排隊', 'Remove from queue')}
+          </Button> : null}
+          {canAssign(card) && !card.sending ? <Button
             size="sm"
             icon="agent"
             disabled={disabled || !project.orcaProjectKey || project.orcaProjectMissing}
@@ -444,6 +459,12 @@ function QueueTab(current: PanelState) {
             <Text muted size="sm">{t('沒有開啟的卡片。', 'No open cards.')}</Text>
           ) : (
             <Stack gap="sm">
+            {project.cards.some(card => card.failure) ? <Row>
+              <Button size="sm" variant="outline" disabled={disabled || !project.orcaProjectKey}
+                onPress={() => { void act('retryFailed', () => plugin.request('fixly.retryFailed', { projectId: project.projectId }, { timeoutMs: 120_000 })) }}>
+                {t('重試全部失敗卡片', 'Retry all failed cards')}
+              </Button>
+            </Row> : null}
             {project.cards.some(canAssign) ? <Row>
               <Button
                 size="sm"

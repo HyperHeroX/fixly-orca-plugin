@@ -108,6 +108,7 @@ test('all routes give reporters one clear pause note without private diagnostics
   for (const finish of ['comment', 'resolve'] as const) {
     for (const isolation of ['folder', 'worktree'] as const) {
       const prompt = agentPrompt(server, 1, 22, finish, isolation)
+      assert.ok(prompt.includes('待人工驗收的檢查用 manual') && prompt.includes('request_review: true'))
       assert.ok(prompt.includes('report_blocked（project_id: 1, card_id: 22）'))
       assert.ok(prompt.includes('不要用 add_comment 重複貼文') && prompt.includes('不要結案'))
       assert.ok(prompt.includes('回報者的語言') && prompt.includes('需要誰回覆什麼'))

@@ -16,7 +16,7 @@
 //   the person chose to keep Orca's own agent arguments.
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
-import { botBrief, gitBotTarget, remoteBotTarget, handOff, findBotChat, listBots, openBotChat, type BotTarget } from './bots.ts'
+import { botBrief, gitBotTarget, remoteBotTarget, handOff, findBotChat, listBots, openBotChat, priorBotWork, type BotTarget } from './bots.ts'
 import { canAssign, isMine, type ManualCard, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import {
   FixlyError,
@@ -220,7 +220,15 @@ type Launch = {
 }
 
 /** A card waiting for a free agent slot. */
-type Queued = { projectId: number; cardId: number }
+type Queued = {
+  projectId: number
+  cardId: number
+  failure?: { reason: string; attempts: number; automatic: boolean }
+  /** A verified checkout created by this queue, before attempting delivery. */
+  prepared?: { id: string; path: string; branch: string; selector: string; repo: string; host: string }
+}
+const MAX_ATTEMPTS = 4
+type StartResult = { ok: boolean; message: string | null; retry: boolean; obsolete?: boolean; hold?: boolean }
 
 const ACTIVE_STATES = new Set<RunState>(['starting', 'working', 'blocked', 'waiting'])
 
@@ -269,6 +277,8 @@ class FixlyWorker {
   private hostChecks = new Map<string, { status: HostView['status']; detail: string | null }>()
   private clearingCredentials = false
   private queue: Queued[] = []
+  private queueWrites = Promise.resolve()
+  private attempted = new Set<Queued>()
   private draining: Promise<void> | null = null
   private workspaceCache: { at: number; rows: WorkspaceRow[] } | null = null
   /** Folder launches in progress: the agent's prompt is sent after it starts, so it cannot be matched by text. */
@@ -337,6 +347,16 @@ class FixlyWorker {
       handle('fixly.chat', async ({ projectId, cardId }) => this.openChat(projectId, cardId)),
       handle('fixly.interrupt', async ({ projectId, cardId, startedAt }) => this.interrupt(projectId, cardId, startedAt)),
       handle('fixly.startAll', async ({ projectId }) => this.startAll(projectId)),
+      handle('fixly.retryFailed', async ({ projectId }) => this.retryFailed(projectId)),
+      handle('fixly.cancelQueued', async ({ projectId, cardId }) => {
+        await this.settle()
+        const project = positiveId(projectId)
+        const card = positiveId(cardId)
+        if (!project || !card || this.starting.has(runKey(project, card)) || this.activeRun(project, card))
+          return this.outcome(false, '卡片狀態已變更，請重新整理。')
+        await this.dequeue(project, card)
+        return this.outcome(true, null)
+      }),
       handle('fixly.mcpCheck', async ({ host }) => this.mcp(host, 'check')),
       handle('fixly.mcpSetup', async ({ host, origin }) => this.mcp(host, 'setup', origin)),
       handle('fixly.mcpRemove', async ({ host }) => this.mcp(host, 'remove')),
@@ -372,6 +392,8 @@ class FixlyWorker {
     this.timer = null
     for (const disposable of this.disposables) disposable.dispose()
     await this.cycling?.catch(() => undefined)
+    await this.draining?.catch(() => undefined)
+    await this.queueWrites
   }
 
   /** Waits for a reload or poll in progress, so answers reflect it. */
@@ -491,10 +513,27 @@ class FixlyWorker {
 
   private readQueue(value: unknown): Queued[] {
     if (!Array.isArray(value)) return []
+    const seen = new Set<string>()
     return value.flatMap((item) => {
-      const projectId = isRecord(item) ? positiveId(item.projectId) : null
-      const cardId = isRecord(item) ? positiveId(item.cardId) : null
-      return projectId === null || cardId === null ? [] : [{ projectId, cardId }]
+      if (!isRecord(item)) return []
+      const projectId = positiveId(item.projectId)
+      const cardId = positiveId(item.cardId)
+      if (!projectId || !cardId || this.activeRun(projectId, cardId)) return []
+      const key = runKey(projectId, cardId)
+      if (seen.has(key)) return []
+      seen.add(key)
+      const queued: Queued = { projectId, cardId }
+      const p = item.prepared
+      if (isRecord(p) && typeof p.id === 'string' && typeof p.path === 'string' && typeof p.branch === 'string' &&
+          typeof p.selector === 'string' && typeof p.repo === 'string' && typeof p.host === 'string') {
+        queued.prepared = { id: p.id, path: p.path, branch: p.branch, selector: p.selector, repo: p.repo, host: p.host }
+      }
+      if (isRecord(item.failure)) {
+        const attempts = positiveId(item.failure.attempts) ?? MAX_ATTEMPTS
+        queued.failure = { attempts, reason: plainText(item.failure.reason, 250) || '未知的錯誤',
+          automatic: item.failure.automatic === true && attempts < MAX_ATTEMPTS }
+      }
+      return [queued]
     })
   }
 
@@ -653,6 +692,7 @@ class FixlyWorker {
   }
 
   private async runCycle(): Promise<void> {
+    this.attempted.clear()
     if (this.stopped) return
     const connection = this.connectionInfo()
     if (!connection) {
@@ -831,6 +871,15 @@ class FixlyWorker {
       next.set(project.id, await listBoardCards(connection, project))
     }
     this.cards = next
+    // A later claim, review, close or block invalidates even a parked retry.
+    const waiting = this.queue.filter(item => {
+      const board = next.get(item.projectId)
+      return !board || board.open.some(card => card.id === item.cardId && canAssign(card))
+    })
+    if (waiting.length !== this.queue.length) {
+      this.queue = waiting
+      await this.saveQueue()
+    }
     // Reconcile after a restart as well as on events. Review never consumes a work slot.
     let finished = false
     for (const [project, board] of next) for (const card of board.review) {
@@ -1004,6 +1053,7 @@ class FixlyWorker {
     const origin = this.config.origin
     const id = positiveId(projectId)
     if (!origin || id === null) return this.outcome(false, '請先完成連線設定。')
+    const previous = this.mapping[String(id)]
     if (orcaProjectKey === null) {
       delete this.mapping[String(id)]
     } else {
@@ -1020,6 +1070,11 @@ class FixlyWorker {
         kind: target.kind,
         ...(hostOf(target.hostId).startsWith(RUNTIME) ? { path: target.path } : {})
       }
+    }
+    if (previous && projectKey(previous.orcaProjectId, previous.hostId) !== orcaProjectKey) {
+      // An earlier assignment must never migrate to a different checkout.
+      this.queue = this.queue.filter(item => item.projectId !== id)
+      await this.saveQueue()
     }
     await this.orca.storage.set(mappingKey(origin), this.mapping)
     this.needsRefresh = true
@@ -1127,6 +1182,19 @@ class FixlyWorker {
     if (!current()) return fail('請先完成 Fixly 連線設定。')
     const folder = target.kind === 'folder'
     const key = runKey(projectId, card.id)
+    const previous = this.runs[key]
+    const queued = this.queue.find(q => q.projectId === projectId && q.cardId === card.id)
+    const prepared = queued?.prepared
+    if (prepared && (folder || prepared.repo !== project.id || prepared.host !== host))
+      return { ...fail('專案設定已變更，請重新整理。'), hold: true }
+    try {
+      const conflict = await priorBotWork(cli, lead.id, projectId, card.id, project.id, environment ?? 'local', !folder,
+        previous?.state === 'done' ? { subject: previous.chat?.subject, workspaceId: previous.workspaceId } : undefined, prepared?.id)
+      if (conflict) return { ...fail(conflict), hold: true }
+    } catch {
+      return fail('無法確認 Bot 對話或工作區，尚未派送。')
+    }
+    if (!current()) return fail('專案設定已變更，請重新整理。')
     const suffix = randomUUID().slice(0, 8)
     const name = workspaceName(projectId, card.id) + (manual || this.runs[key] ? '-' + suffix : '')
     const isolation = folder ? 'folder' : 'worktree'
@@ -1136,7 +1204,14 @@ class FixlyWorker {
     try {
       let workspaceId: string
       let destination: BotTarget | null
-      if (environment) {
+      if (prepared) {
+        workspaceId = prepared.id
+        destination = environment
+          ? await remoteBotTarget(cli, environment, project.id, project.path, prepared)
+          : await gitBotTarget(cli, workspaceId, project.id, project.path)
+        if (!destination || destination.selector !== prepared.selector || destination.path !== prepared.path ||
+            destination.branch !== prepared.branch) return { ...fail('無法核對目標專案與工作區，未派送給 Bot。'), hold: true }
+      } else if (environment) {
         const created = folder ? null :
           await createRemoteWorktree(cli, environment, project.id, name, 'skip')
         const id = created ? created.id : await projectWorkspace(cli, environment, project.id, project.path)
@@ -1167,6 +1242,11 @@ class FixlyWorker {
       }
       reserved = workspaceKey
       this.botWorkspaces.add(workspaceKey)
+      if (queued && !prepared && !folder && destination.branch) {
+        queued.prepared = { id: workspaceId, path: destination.path, branch: destination.branch,
+          selector: destination.selector, repo: project.id, host }
+        await this.saveQueue()
+      }
       const marker = '<!-- fixly-report-' + randomUUID() + ' -->'
       const run: Run = {
         projectId, cardId: card.id, ...(card.key ? { key: card.key } : {}), title: card.title,
@@ -1180,10 +1260,14 @@ class FixlyWorker {
       const label = project.name.replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 48)
       const subject = `Fixly ${projectId}-${card.id} · ${suffix} · ${label}`
       run.chat = { lead: lead.id, subject }
-      if (manual) {
-        const latest = await this.manualCard(connection, projectId, card.id, manual)
-        if (!latest || !current()) return fail('卡片狀態已變更，請重新整理。')
-      }
+      // Creating a remote checkout can take minutes. Do not send if another
+      // agent has taken the card while we were preparing the workspace.
+      const boardProject = this.projects.find(item => item.id === projectId)
+      if (!boardProject || !current()) return fail('專案設定已變更，請重新整理。')
+      const latest = manual ? await this.manualCard(connection, projectId, card.id, manual)
+        : (await this.readBoard(connection, boardProject))?.open.find(item => item.id === card.id && canAssign(item))
+      if (!current()) return fail('專案設定已變更，請重新整理。')
+      if (!latest) return { ...fail('卡片狀態已變更，請重新整理。'), obsolete: true }
       try {
         await handOff(cli, sender ?? destination.selector, lead.id, subject, brief, async () => {
           if (!current()) throw new Error('Settings changed')
@@ -1193,11 +1277,10 @@ class FixlyWorker {
           if (!current()) throw new Error('Settings changed')
         })
       } catch {
-        if (this.runs[key] === run) {
-          run.botStatus = 'unknown'
-          run.state = 'waiting'
-          await this.saveRuns()
-        }
+        if (this.runs[key] !== run) return fail('無法建立本機派工終端機，尚未派送。')
+        run.botStatus = 'unknown'
+        run.state = 'waiting'
+        await this.saveRuns()
         this.publish()
         return fail('無法確認 Bot 派送結果。請檢查 Bot 對話與工作區，確認已停止後再標記中斷並重試。')
       }
@@ -1277,7 +1360,7 @@ class FixlyWorker {
   }
 
   /** Starts a card at once; `retry` means it can be tried again later (its folder is busy). */
-  private async startCardNow(projectId: unknown, cardId: unknown, manual?: ManualCard): Promise<{ ok: boolean; message: string | null; retry: boolean }> {
+  private async startCardNow(projectId: unknown, cardId: unknown, manual?: ManualCard): Promise<StartResult> {
     const fail = (message: string, retry = false) => ({ ok: false, message, retry })
     const fixlyProject = positiveId(projectId)
     const card = positiveId(cardId)
@@ -1293,6 +1376,7 @@ class FixlyWorker {
     }
     this.starting.add(key)
     try {
+      this.publish()
       // Read the list again: the card may have been claimed since the panel drew it.
       const project = this.projects.find(item => item.id === fixlyProject)
       if (!project) return fail('請先完成 Fixly 連線設定。')
@@ -1302,7 +1386,7 @@ class FixlyWorker {
       if (this.mapping[String(fixlyProject)] !== target) return fail('請先完成 Fixly 連線設定。')
       if (!summary) {
         this.publish()
-        return fail(manual ? '卡片狀態已變更，請重新整理。' : '這張卡片已被認領、已結案或不存在。')
+        return { ...fail(manual ? '卡片狀態已變更，請重新整理。' : '這張卡片已被認領、已結案或不存在。'), obsolete: true }
       }
       // Recognise this card's agent launch, which may come after setup runs.
       const settings = copySettings(this.settingsFor(fixlyProject))
@@ -1528,7 +1612,6 @@ class FixlyWorker {
       this.queue.push(item)
       added += 1
     }
-    if (added > 0) void this.saveQueue()
     return added
   }
 
@@ -1539,13 +1622,19 @@ class FixlyWorker {
   }
 
   private async saveQueue(): Promise<void> {
-    if (this.config.origin) await this.orca.storage.set(queueKey(this.config.origin), this.queue)
+    const origin = this.config.origin
+    if (!origin) return
+    const snapshot = this.queue.map(item => ({ ...item }))
+    const write = this.queueWrites.then(() => this.orca.storage.set(queueKey(origin), snapshot))
+    this.queueWrites = write.catch(() => undefined)
+    await write
   }
 
   /**
    * Starts queued cards while fewer than `maxAgents` agents are working. A card
-   * that cannot start (claimed meanwhile, project unmapped) leaves the queue;
-   * one whose folder is busy waits for the next round.
+   * claimed elsewhere leaves the queue. A busy folder costs no attempt.
+   * Bot failures before dispatch stay visible. An uncertain send belongs
+   * exclusively to the persisted run and must never be sent again here.
    */
   private drainQueue(): Promise<void> {
     if (this.draining) return this.draining
@@ -1560,6 +1649,7 @@ class FixlyWorker {
 
   private async drainNow(): Promise<void> {
     const deferred = new Set<Queued>()
+    const notified = new Set<string>()
     while (!this.stopped && !this.authFailed) {
       const slots = this.config.maxAgents - this.activeCount()
       if (slots <= 0) break
@@ -1567,7 +1657,7 @@ class FixlyWorker {
       // writer and the launch hooks for ordinary agents serialized.
       const batch: Queued[] = []
       for (const item of this.queue) {
-        if (deferred.has(item)) continue
+        if (deferred.has(item) || this.attempted.has(item) || item.failure?.automatic === false) continue
         const parallel = this.mapping[String(item.projectId)]?.kind === 'git' && this.settingsFor(item.projectId).bot
         if (!parallel && batch.length) break
         batch.push(item)
@@ -1578,21 +1668,59 @@ class FixlyWorker {
       // A persisted pending handoff prevents a second send after a restart.
       await Promise.all(batch.map(async next => {
         const result = await this.startCardNow(next.projectId, next.cardId)
+        if (!this.queue.includes(next)) return
         if (result.retry) {
           deferred.add(next)
           return
         }
-        this.queue = this.queue.filter(item => item !== next)
+        const bot = this.settingsFor(next.projectId).bot
+        if (!result.ok && bot && !result.obsolete && !this.activeRun(next.projectId, next.cardId)) {
+          const attempts = (next.failure?.attempts ?? 0) + 1
+          next.failure = { reason: result.message ?? '未知的錯誤', attempts, automatic: !result.hold && attempts < MAX_ATTEMPTS }
+          this.attempted.add(next)
+          deferred.add(next)
+        } else {
+          this.queue = this.queue.filter(item => item !== next)
+        }
+        await this.saveQueue()
+        this.publish()
         if (result.ok) {
           const run = this.runs[runKey(next.projectId, next.cardId)]
           void this.notify(run?.botStatus ? 'Fixly：已自動交給 Bot' : 'Fixly：已自動交給 agent', cardName(run ?? next))
         } else {
-          if (this.settingsFor(next.projectId).bot) void this.notify('Fixly：未確認 Bot 派送', cardName(next) + ' · ' + result.message)
+          const notice = next.projectId + ':' + result.message
+          if (bot && !result.obsolete && (!next.failure || (!notified.has(notice) && (next.failure.attempts === 1 || !next.failure.automatic)))) {
+            notified.add(notice)
+            void this.notify('Fixly：未確認 Bot 派送', cardName(next) + ' · ' + result.message)
+          }
           this.orca.log(`queued card ${next.projectId}:${next.cardId} not started: ${result.message ?? 'unknown'}`)
         }
       }))
-      await this.saveQueue()
     }
+  }
+
+  private async retryFailed(projectId: unknown): Promise<Outcome> {
+    await this.settle()
+    const project = positiveId(projectId)
+    if (!project || !this.mapping[String(project)] || !this.settingsFor(project).bot)
+      return this.outcome(false, '專案設定已變更，請重新整理。')
+    for (const item of this.queue) {
+      if (item.projectId !== project || !item.failure) continue
+      delete item.failure
+      this.attempted.delete(item)
+    }
+    await this.saveQueue()
+    this.publish()
+    await this.drainQueue()
+    return this.queueOutcome(project, null)
+  }
+
+  private queueOutcome(project: number, message: string | null): Outcome {
+    const failed = this.queue.filter(item => item.projectId === project && item.failure).length
+    if (failed) return this.outcome(false, `有 ${failed} 張派送失敗，已保留在佇列。`)
+    if (Object.values(this.runs).some(run => run.projectId === project && run.botStatus === 'unknown' && run.state !== 'done'))
+      return this.outcome(false, '無法確認 Bot 派送結果。請檢查 Bot 對話與工作區，確認已停止後再標記中斷並重試。')
+    return this.outcome(true, message)
   }
 
   private async startAll(projectId: unknown): Promise<Outcome> {
@@ -1603,7 +1731,7 @@ class FixlyWorker {
     const added = this.enqueue(cards.map((card) => ({ projectId: project, cardId: card.id })))
     await this.saveQueue()
     await this.drainQueue()
-    return this.outcome(true, added > 0 ? `已排入 ${added} 張卡片，最多同時 ${this.config.maxAgents} 個 agent 處理。` : '沒有可排入的卡片。')
+    return this.queueOutcome(project, added > 0 ? `已排入 ${added} 張卡片，最多同時 ${this.config.maxAgents} 個 agent 處理。` : '沒有可排入的卡片。')
   }
 
   // ---- Fixly MCP on agent hosts ----------------------------------------------
@@ -1875,7 +2003,9 @@ class FixlyWorker {
           ...card,
           dispatched: this.activeRun(project.id, card.id),
           url: origin ? cardUrl(origin, project.id, card.id) : '',
-          queued: this.queue.some((item) => item.projectId === project.id && item.cardId === card.id)
+          queued: this.queue.some(item => item.projectId === project.id && item.cardId === card.id),
+          sending: this.starting.has(runKey(project.id, card.id)),
+          failure: this.queue.find(item => item.projectId === project.id && item.cardId === card.id)?.failure
         }))
       }
     })

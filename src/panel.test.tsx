@@ -628,6 +628,28 @@ test('chooses a lead and distinct teammates, exposes bot permissions and returns
   assert.deepEqual(view.errors, [])
 })
 
+test('queue failure stays visible when bots are unavailable and can be retried or cancelled', async () => {
+  const state = sampleState({ bots: [] })
+  const project = state.projects[0]
+  project.settings.bot = { mode: 'single', lead: 'lead', members: [] }
+  project.cards[0].queued = true
+  project.cards[0].failure = { attempts: 1, automatic: true, reason: '無法取得本機 Bot 清單，請檢查 Orca CLI。' }
+  const actions: unknown[] = []
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => state,
+    'fixly.retryFailed': input => { actions.push(input); return { ok: true, state, message: null } },
+    'fixly.cancelQueued': input => { actions.push(input); return { ok: true, state, message: null } }
+  } }) })
+  assert.ok(view.find({ text: '派送失敗' }))
+  assert.ok(view.find({ text: /無法取得本機 Bot 清單/ }))
+  assert.ok(view.find({ text: /下次輪詢會重試/ }))
+  assert.equal(Boolean(view.find({ role: 'button', text: '交給 Bot' })), false)
+  await view.press({ role: 'button', text: '重試全部失敗卡片' })
+  await view.press({ role: 'button', text: '取消排隊' })
+  assert.deepEqual(actions, [{ projectId: 1 }, { projectId: 1, cardId: 4 }])
+  assert.deepEqual(view.errors, [])
+})
+
 test('a local bot mapped to a paired remote project enables manual, bulk and automatic dispatch', async () => {
   const state = sampleState({ bots: [{ id: 'lead', name: 'Lead', paused: false }] })
   const project = state.projects[0]

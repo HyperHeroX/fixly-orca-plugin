@@ -1247,24 +1247,30 @@ const team = { mode: 'team' as const, lead, members: [peer] }
 const single = { mode: 'single' as const, lead, members: [] }
 function botHost() {
   const calls: string[][] = []
-  const control = { paused: false, noReceipt: false, wrongRepo: false, pending: 0, peak: 0 }
+  const control = { paused: false, noReceipt: false, wrongRepo: false, pending: 0, peak: 0,
+    offline: false, prior: '', chat: '', senderDown: false, onCheckout: () => {} }
   main.useOrcaCli(async args => {
     calls.push(args)
     if (args[0] === 'environment') return { environments: [] }
     if (args[0] === 'bot' && args[1] === 'chats') {
       if (args[2] === 'open') return {}
+      if (control.chat) return { chats: [{ title: control.chat, id: peer }] }
       return { chats: calls.filter(c => c[0] === 'orchestration').map(c => ({ id: peer, title: c[c.indexOf('--subject') + 1] })) }
     }
+    if (args[0] === 'worktree' && args[1] === 'list') return { worktrees: control.prior ? [{ branch: control.prior }] : [] }
+    if (args[0] === 'bot' && control.offline) throw new Error('CLI unavailable')
     if (args[0] === 'bot') return { bots: [
       { name: 'Owner', id: lead, paused: false },
       { name: 'Developer', id: peer, paused: control.paused },
       { name: 'Ignore me', id: '--unknown', paused: false }
     ] }
     if (args[0] === 'worktree' && args[1] === 'show') {
+      control.onCheckout()
       const id = args[args.indexOf('--worktree') + 1].slice(3)
       return { worktree: { id, repoId: control.wrongRepo ? 'other' : 'repo-1', isMainWorktree: false,
         path: 'E:/work/' + id, branch: 'refs/heads/' + id, address: { environment: 'local', worktree: 'identity:' + id } } }
     }
+    if (args[0] === 'terminal' && args[1] === 'create' && control.senderDown) throw new Error('sender unavailable')
     if (args[0] === 'terminal' && args[1] === 'create') return { terminal: { handle: 'term_' + args[args.indexOf('--worktree') + 1] } }
     if (args[0] === 'terminal' && args[1] === 'close') return { closed: true }
     if (args[0] === 'orchestration') {
@@ -1428,6 +1434,113 @@ test('refuses a checkout belonging to a different project before creating a send
   assert.equal(cli.sends().length, 0)
 })
 
+test('24 interrupted bot assignments survive a missing CLI, a restart and changes on the board', async () => {
+  const fake = fakeFixly()
+  const cli = botHost()
+  const mock = connected()
+  fake.cards[1] = Array.from({ length: 24 }, (_, i) => card(20 + i, 'Queue'))
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single } })
+  cli.control.offline = true
+  const failed = await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal(failed.ok, false)
+  assert.ok(failed.message?.includes('24 張派送失敗'))
+  assert.equal(failed.state.projects[0].cards.filter(c => c.queued && c.failure?.automatic && c.failure.attempts === 1).length, 24)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+  assert.equal(cli.sends().length, 0)
+  const storage = mock.data().storage
+  await worker.deactivate()
+  fake.cards[1] = [{ ...card(20, 'Claimed'), assignee: 'somebody' }, ...fake.cards[1].slice(2)]
+  worker = await mountWorker(main, { host: host({ isolated: true, settings: { maxAgents: 2 }, secrets: { [`token:${ORIGIN}`]: TOKEN }, storage }) })
+  const restored = await worker.request('fixly.state')
+  assert.equal(restored.projects[0].cards.filter(c => c.failure?.attempts === 2).length, 22)
+  assert.equal(cli.sends().length, 0)
+  cli.control.offline = false
+  const retry = await worker.request('fixly.refresh')
+  assert.equal(cli.sends().length, 2)
+  assert.deepEqual(retry.state.runs.map(run => run.cardId).sort(), [22, 23])
+  assert.equal(retry.state.projects[0].cards.filter(c => c.queued).length, 20)
+  assert.ok(!retry.state.projects[0].cards.find(c => c.id === 20)?.queued)
+})
+
+test('automatic retries stop after three retries, manual retry skips cancellation and never resends uncertain mail', async () => {
+  const fake = fakeFixly()
+  const cli = botHost()
+  fake.cards[1] = [card(4, 'One'), card(6, 'Two')]
+  worker = await mountWorker(main, { host: connected() })
+  const input = { projectId: 1 }
+  await worker.request('fixly.projectSettings', { ...input, change: { bot: single } })
+  cli.control.offline = true
+  await worker.request('fixly.startAll', input)
+  for (let n = 0; n < 5; n++) await worker.request('fixly.refresh')
+  const first = (await worker.request('fixly.state')).projects[0].cards[0]
+  assert.deepEqual(first.failure, { attempts: 4, automatic: false, reason: '無法取得本機 Bot 清單，請檢查 Orca CLI。' })
+  await worker.request('fixly.cancelQueued', { ...input, cardId: 6 })
+  cli.control.offline = false
+  cli.control.noReceipt = true
+  const retry = await worker.request('fixly.retryFailed', input)
+  assert.equal(retry.ok, false)
+  assert.equal(retry.state.runs[0].botStatus, 'unknown')
+  assert.equal(retry.state.projects[0].cards.some(c => c.queued), false)
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.retryFailed', input)
+  assert.equal(cli.sends().length, 1)
+})
+
+test('prior worktree and chat stop bulk handoffs, even on retry, without matching a longer card ID', async () => {
+  const fake = fakeFixly()
+  const cli = botHost()
+  fake.cards[1] = [card(4, 'One'), card(6, 'Two')]
+  const mock = connected()
+  worker = await mountWorker(main, { host: mock })
+  const input = { projectId: 1 }
+  await worker.request('fixly.projectSettings', { ...input, change: { bot: single } })
+  cli.control.prior = 'refs/heads/owner/fixly-1-4-review'
+  cli.control.chat = "your owner's agent: Fixly 1-6 · abcdef01 · repo"
+  const result = await worker.request('fixly.startAll', input)
+  assert.ok(result.state.projects[0].cards.every(c => c.failure?.automatic === false))
+  await worker.request('fixly.retryFailed', input)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+  assert.equal(cli.sends().length, 0)
+  cli.control.prior = 'refs/heads/owner/fixly-1-40'
+  const recovered = await worker.request('fixly.retryFailed', input)
+  assert.equal(recovered.state.runs[0].cardId, 4)
+  assert.equal(cli.sends().length, 1)
+})
+
+test('restart after a failed sender revalidates its prepared checkout without creating a second one', async () => {
+  const fake = fakeFixly()
+  fake.cards[1] = [card(4, 'Issue')]
+  const cli = botHost()
+  const mock = connected()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single } })
+  cli.control.senderDown = true
+  const failed = await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.state.runs.length, 0)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 1)
+  await worker.deactivate()
+  cli.control.senderDown = false
+  const reboot = host({ secrets: { [`token:${ORIGIN}`]: TOKEN }, storage: mock.data().storage })
+  worker = await mountWorker(main, { host: reboot })
+  assert.equal((await worker.request('fixly.state')).runs[0].botStatus, 'sent')
+  assert.equal(paramsOf(reboot, 'workspace.create').length, 0)
+  assert.equal(cli.sends().length, 1)
+})
+
+test('a concurrent claim while creating a checkout stops delivery', async () => {
+  const fake = fakeFixly()
+  fake.cards[1] = [card(4, 'Issue')]
+  const cli = botHost()
+  worker = await mountWorker(main, { host: connected() })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single } })
+  cli.control.onCheckout = () => { fake.cards[1] = [{ ...card(4, 'Issue'), assignee: 'other' }] }
+  const result = await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal(result.state.projects[0].cards.some(c => c.queued), false)
+  assert.equal(cli.sends().length, 0)
+})
+
 test('a shared folder admits one bot writer and queues the other card', async () => {
   const fake = fakeFixly()
   fake.cards[1] = [card(11, 'one'), card(12, 'two')]
@@ -1512,6 +1625,10 @@ test('paired Git worktrees stay remote while the local lead gets a new chat for 
     assert.ok(args.includes('bot:' + lead) && args.includes('new'))
     assert.ok(body.includes('bot:' + peer) && body.includes('worktree show --environment ' + ENV))
     assert.ok(body.includes('terminal create --environment ' + ENV))
+    const sequence = ['claim_card', 'get_card', 'check_feature_risks', 'orca orchestration send'].map(text => body.indexOf(text))
+    assert.ok(sequence.every((at, i) => at >= 0 && (!i || at > sequence[i - 1])))
+    assert.ok(body.includes(`project_id: 1, card_id: ${id}`) && body.includes('遠端代理不需要 Fixly'))
+    assert.ok(body.includes('本機重新 get_card') && body.includes('adopted') && body.includes('skipped'))
     assert.ok(body.includes('identity:remote-fixly-1-' + id) && body.includes('refs/heads/fixly-1-' + id))
     assert.ok(!body.includes('E:/repo') && !body.includes(TOKEN) && !body.includes('untrusted'))
   }

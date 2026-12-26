@@ -1,5 +1,9 @@
 // Only translate plugin diagnostics. Leave project names, card text and upstream details intact.
 const messages: Record<string, string> = {
+  '已有這張卡片的 Bot 對話，請確認原工作是否結束。': 'A bot chat for this card exists. Check whether the earlier work has ended.',
+  '已有這張卡片的工作區，請確認原工作是否結束。': 'A workspace for this card exists. Check whether the earlier work has ended.',
+  '無法確認 Bot 對話或工作區，尚未派送。': 'Could not verify bot chats or workspaces. Nothing was sent.',
+  '無法建立本機派工終端機，尚未派送。': 'Could not create a local sender terminal. Nothing was sent.',
   '卡片狀態已變更，請重新整理。': 'The card changed. Refresh before trying again.',
   '請先選擇 Bot。': 'Select a bot first.',
   '已解除指派，請重新整理看板。': 'Claim released. Refresh the board.',
@@ -138,6 +142,7 @@ export function englishMessage(text: string): string {
   }
   return text
     .replace(/^已排入 (\d+) 張卡片，最多同時 (\d+) 個 agent 處理。$/, 'Queued $1 cards. Up to $2 agents can run at once.')
+    .replace(/^有 (\d+) 張派送失敗，已保留在佇列。$/, '$1 failed assignments remain in the queue.')
     .replace(/^Fixly MCP 已設定，但連不上 Fixly（(.*)）。請確認這台主機能連到 (.*)。$/, (_, detail: string, origin: string) =>
       `Fixly MCP is configured but cannot connect (${englishMessage(detail)}). Check access to ${origin}.`)
     .replace(/^Fixly 回應錯誤（HTTP (\d+)）。$/, 'Fixly returned HTTP $1.')
