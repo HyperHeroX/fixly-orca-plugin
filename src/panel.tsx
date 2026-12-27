@@ -49,6 +49,25 @@ import type {
 } from './protocol.ts'
 
 const state = atom<PanelState | null>(null)
+const workerUnavailable = atom(false)
+let stateRevision = 0
+
+function receiveState(next: PanelState): void {
+  stateRevision++
+  set(workerUnavailable, false)
+  set(state, next)
+}
+
+async function requestState(): Promise<void> {
+  const revision = stateRevision
+  try {
+    const next = await plugin.request('fixly.state')
+    if (revision === stateRevision) receiveState(next)
+  } catch {
+    // A newer push proves that the worker is alive, even if startup timed out.
+    if (revision === stateRevision) set(workerUnavailable, true)
+  }
+}
 /** The tab shown: `queue`, `runs`, `review` or `projects`. Before 0.7.0 `settings` was a tab too; it now falls back to `queue`. */
 const tab = atom('tab', 'queue', { persist: 'plugin' })
 const TABS = new Set(['queue', 'runs', 'review', 'projects'])
@@ -110,7 +129,7 @@ async function act(key: string, run: () => Promise<Outcome>): Promise<boolean> {
   set(notice, null)
   try {
     const outcome = await run()
-    set(state, outcome.state)
+    receiveState(outcome.state)
     if (outcome.message) set(notice, { ok: outcome.ok, text: outcome.message })
     return outcome.ok
   } catch {
@@ -259,14 +278,11 @@ function shownProjects(current: PanelState): { ids: Set<number> | null; note: st
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
-    plugin.on('fixly.state', (next) => set(state, next)),
+    plugin.on('fixly.state', receiveState),
     // Orca sends the current workspace first, then each change of focus.
     on('workspace.changed', ({ context }) => updateFocus(context?.workspaceId ?? null))
   )
-  void plugin
-    .request('fixly.state')
-    .then((next) => set(state, next))
-    .catch(() => set(notice, { ok: false, text: t('外掛的背景程式沒有回應。', 'The plugin worker did not respond.') }))
+  void requestState()
 }
 
 function runLabels(): Record<RunState, { text: string; tone: 'neutral' | 'accent' | 'warning' | 'success' }> {
@@ -335,7 +351,7 @@ function ManualActions(current: PanelState, project: QueueProject, card: QueueCa
 
 function BlockedActions(url: string) {
   return <Stack gap="xs">
-    <Text size="xs" muted>{t('請先留言補充資訊，由發布者、PM 或管理員按「恢復處理」，再回來重新整理。', 'Reply on the card and have the reporter, PM or admin resume it. Then refresh here.')}</Text>
+    <Text size="xs" muted>{t('若仍有阻礙，請到卡片補充資訊。若原負責人自己標記且已完成，可直接送審解除標記。', 'Reply on the card if more information is needed. An assignee who set the block can clear it by submitting completed work for review.')}</Text>
     <Button size="sm" icon="open-external" onPress={() => openInFixly(url)}>{t('到 Fixly 回覆並恢復處理', 'Reply and resume in Fixly')}</Button>
   </Stack>
 }
@@ -631,9 +647,14 @@ function RunsTab(work: ReturnType<typeof shownWork>) {
   if (!work.board.length && !work.history.length) {
     return <EmptyState icon="agent" title={t('目前沒有處理中的卡片', 'No cards in progress')} description={t('卡片移到看板的處理中列表後會顯示在這裡。', 'Cards appear here when they move to an in-progress list.')} />
   }
+  const active = work.board.filter(({ card }) => !card.blockedReason)
+  const blocked = work.board.filter(({ card }) => card.blockedReason)
   return (
     <Stack gap="sm">
-      {work.board.map(({ card, run }) => run ? RunRow(run, card) : BoardRow(card))}
+      {active.map(({ card, run }) => run ? RunRow(run, card) : BoardRow(card))}
+      {blocked.length ? <Heading level={3}>{t('受阻待確認', 'Blocked for review')} · {blocked.length}</Heading> : null}
+      {blocked.length ? <Text size="xs" muted>{t('若修正完成、只剩人工驗證，請原負責人附上步驟送待驗收。已實測失敗的部分仍須修正。', 'If only human testing remains, ask the assignee to submit with test steps. Failed checks still need fixes.')}</Text> : null}
+      {blocked.map(({ card, run }) => run ? RunRow(run, card) : BoardRow(card))}
       {work.history.length ? <Heading level={3}>{t('其他派送紀錄', 'Other dispatches')}</Heading> : null}
       {work.history.map(run => RunRow(run))}
     </Stack>
@@ -1141,7 +1162,16 @@ function SettingsView(current: PanelState) {
 export default function Panel() {
   const current = read(state)
   const message = read(notice)
-  if (!current) return <Spinner label={t('載入 Fixly 中', 'Loading Fixly')} />
+  if (read(workerUnavailable)) return <Stack gap="sm">
+    <Callout tone="warning" title={t('無法連上 Fixly 背景程式', 'Cannot reach the Fixly worker')}>
+      <Text size="sm">{t('請到 Orca 設定 → 外掛，確認 Fixly 已核准並啟用，再重新連線。', 'Check that Fixly is approved and enabled in Orca Settings → Plugins, then reconnect.')}</Text>
+    </Callout>
+    <Button onPress={() => void requestState()}>{t('重新連線', 'Reconnect')}</Button>
+  </Stack>
+  if (!current || (current.syncing && current.connection.checkedAt === null)) return <Stack gap="sm">
+    <Spinner label={t('正在同步 Fixly…', 'Syncing Fixly…')} />
+    <Button size="sm" onPress={() => void requestState()}>{t('重新讀取狀態', 'Check status')}</Button>
+  </Stack>
   const connection = current.connection
   const { ids } = shownProjects(current)
   const work = shownWork(current, ids)
@@ -1170,6 +1200,7 @@ export default function Panel() {
           />
         </Row>
       </Row>
+      {current.syncing ? <Text size="xs" muted>{t('正在背景同步，完成後自動更新。', 'Syncing in the background. This panel updates automatically.')}</Text> : null}
       {connection.state === 'error' ? (
         <Callout tone="danger" title={t('無法連線到 Fixly', 'Cannot connect to Fixly')}>
           <Text size="sm">{connection.message ? diagnostic(connection.message) : t('請檢查網址與權杖。', 'Check your URL and token.')}</Text>

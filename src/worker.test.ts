@@ -307,6 +307,21 @@ test('lists open cards only for projects mapped to an Orca project', async () =>
   assert.ok(!fake.seen.some((request) => request.name === 'list_cards' && request.url !== `${ORIGIN}/mcp`))
 })
 
+test('ordinary open cards produce JSON-safe panel replies and live updates', async () => {
+  fakeFixly()
+  worker = await mountWorker(main, { host: connected() })
+  const initial = await worker.request('fixly.state')
+  assert.equal(initial.projects[0].cards.length, 1)
+  assert.ok(!('failure' in initial.projects[0].cards[0]))
+  const refreshed = await worker.request('fixly.refresh')
+  const updates = worker.posts.filter(post => post.event === 'fixly.state')
+  assert.ok(updates.length > 0)
+  // Orca rejects undefined values instead of silently dropping them like JSON.stringify.
+  for (const value of [initial, refreshed, ...updates.map(post => post.payload)]) {
+    assert.deepEqual(value, JSON.parse(JSON.stringify(value)))
+  }
+})
+
 test('keeps work from Fixly in progress without creating local runs or dispatching it again', async () => {
   const fake = fakeFixly()
   fake.projects = [{ id: 1, name: 'Board', lists: [
@@ -1331,6 +1346,10 @@ test('hands new cards to one team lead, tracks claims and waits for a verified r
   await worker.request('fixly.refresh')
   assert.equal(cli.sends().length, 1)
   fake.events.push(event('comment_added', 11))
+  // Even a copied marker is not a submission. No model-backed get_card per comment.
+  assert.equal((await worker.request('fixly.refresh')).state.runs[0].botStatus, 'claimed')
+  assert.ok(!fake.seen.some(request => request.name === 'get_card'))
+  fake.cards[1].push({ ...card(11, 'Submitted'), reviewer: 'client@example.com' })
   const final = (await worker.request('fixly.refresh')).state
   assert.equal(final.runs.find(r => r.cardId === 11)?.botStatus, 'reported')
   assert.equal(cli.sends().length, 2)
@@ -1349,7 +1368,7 @@ test('single bot persists across restarts and closing the card ends tracking', a
   const args = cli.sends()[0]
   const body = args[args.indexOf('--body') + 1]
   assert.match(body, /resolve_card/)
-  assert.ok(!body.includes(peer) && !body.includes('fixly-report-'))
+  assert.ok(!body.includes(peer) && body.includes('fixly-report-') && body.includes('直接結案時不可加上'))
   const stored = mock.data().storage
   await worker.deactivate()
   worker = await mountWorker(main, { host: host({ secrets: { [`token:${ORIGIN}`]: TOKEN }, storage: stored }) })
@@ -1760,11 +1779,12 @@ test('a server approval wakes the exact original remote-project bot chat once af
   const marker = (i: number) => body(i).match(/<!-- fixly-report-[a-f0-9-]+ -->/)?.[0]
   assert.ok(body(0).includes('Run DEV integration checks') && !body(0).includes('PRIVATE OTHER PROJECT'))
   const event = (kind: string) => ({ data: { kind, project_id: 1, card_id: '4', actor: 'agent@example.com' } })
-  fake.report = marker(0)
+  fake.cards[1] = [{ ...card(4, 'Report'), reviewer: 'client@example.com' }]
   fake.events.push(event('card_claimed'),event('comment_added'),event('comment_added'))
   assert.equal((await worker.request('fixly.refresh')).state.runs[0].botStatus, 'reported')
   assert.equal(cli.sent.length, 1)
   await worker.deactivate()
+  fake.cards[1] = [{ ...card(4, 'Working'), assignee: 'agent@example.com' }]
   fake.approvals = [{ id: '7', projectId: 1, cardId: 4 }]
   cli.control.wrongBranch = true
   worker = await mountWorker(main, { host: mock })
@@ -1783,19 +1803,19 @@ test('a server approval wakes the exact original remote-project bot chat once af
   fake.approvals = []
   fake.events.push(event('comment_added'))
   assert.equal((await worker.request('fixly.refresh')).state.runs[0].botStatus, 'claimed')
-  fake.report = marker(1)
+  fake.cards[1] = [{ ...card(4, 'Report'), reviewer: 'client@example.com' }]
   fake.events.push(event('comment_added'))
   assert.equal((await worker.request('fixly.refresh')).state.runs[0].botStatus, 'reported')
   assert.equal(cli.remote.of('worktree', 'create').length, 1)
 })
 
-test('a matched return resumes only the original bot chat and asks for all reply images', async () => {
+for (const finish of ['comment', 'resolve'] as const) test('a matched return resumes only the original bot chat after review: ' + finish, async () => {
   const fake = fakeFixly()
   const cli = pairedBotCli()
   const mock = connected()
   worker = await mountWorker(main, { host: mock })
   await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'runtime:' + ENV + '|repo-shop' })
-  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single, autoStart: false, finish: 'comment' } })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single, autoStart: false, finish } })
   assert.ok((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok)
   const body = (i: number) => cli.sent[i][cli.sent[i].indexOf('--body') + 1]
   const marker = body(0).match(/<!-- fixly-report-[a-f0-9-]+ -->/)![0]
@@ -1821,4 +1841,34 @@ test('a matched return resumes only the original bot chat and asks for all reply
   assert.ok(!body(1).includes('核准範圍') && !body(1).includes(marker))
   assert.deepEqual(fake.received, ['sending', 'sent'])
   assert.equal(cli.remote.of('worktree', 'create').length, 1)
+})
+
+test('slow polling returns a bounded snapshot, coalesces refresh and publishes recovery', async () => {
+  const fake = fakeFixly()
+  const fetchNow = globalThis.fetch
+  let release!: () => void
+  const delayed = new Promise<void>(resolve => { release = resolve })
+  globalThis.fetch = (async (...args) => {
+    await delayed
+    return fetchNow(...args)
+  }) as typeof fetch
+  worker = await mountWorker(main, { host: connected() })
+  const watchdog = setTimeout(release, 3000)
+  try {
+    const [read, first, second] = await Promise.all([
+      worker.request('fixly.state'), worker.request('fixly.refresh'), worker.request('fixly.refresh')
+    ])
+    assert.equal(read.syncing, true)
+    assert.equal(first.state.syncing, true)
+    assert.equal(second.state.syncing, true)
+    assert.equal(fake.seen.length, 0)
+  } finally {
+    clearTimeout(watchdog)
+    release()
+  }
+  const ready = await worker.request('fixly.state')
+  assert.ok(!ready.syncing && ready.connection.state === 'ok')
+  assert.equal(ready.projects[0].cards.length, 1)
+  assert.equal(fake.seen.filter(r => r.name === 'list_projects').length, 2)
+  assert.ok(worker.posts.some(p => p.event === 'fixly.state' && (p.payload as typeof ready).connection.state === 'ok'))
 })

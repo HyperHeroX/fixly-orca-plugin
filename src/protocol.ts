@@ -165,6 +165,8 @@ export interface Focus {
 }
 
 export interface PanelState {
+  /** A bounded read returned before the first poll or an explicit refresh finished. */
+  syncing?: boolean
   bots: BotOption[]
   lastPollAt: number | null
   pollMinutes: number

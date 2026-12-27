@@ -298,6 +298,7 @@ class FixlyWorker {
   private backoffMs = 0
   private nextPollMs: number | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
+  private panelRefresh: Promise<void> | null = null
   private cycling: Promise<void> | null = null
   private loading: Promise<void> | null = null
   private stopped = false
@@ -313,21 +314,17 @@ class FixlyWorker {
     const { orca } = this
     const handle = orca.panels.handle.bind(orca.panels)
     this.disposables.push(
-      handle('fixly.state', async () => {
-        await this.settle()
-        return this.state()
-      }),
+      handle('fixly.state', () => this.panelSnapshot(this.panelRefresh ?? this.settle())),
       handle('fixly.bots', async () => {
         const ok = await this.refreshBots()
         return this.outcome(ok, ok ? null : '無法取得本機 Bot 清單，請檢查 Orca CLI。')
       }),
       handle('fixly.refresh', async () => {
-        await this.settle()
-        this.needsRefresh = true
-        this.authFailed = false
-        await this.cycle()
-        await this.drainQueue()
-        return this.outcome(this.connection.state !== 'error', this.connection.state === 'error' ? this.connection.message : null)
+        // Several panels may refresh during the same long remote dispatch.
+        this.panelRefresh ??= this.refreshPanel().finally(() => { this.panelRefresh = null })
+        const state = await this.panelSnapshot(this.panelRefresh)
+        const failed = !state.syncing && state.connection.state === 'error'
+        return { ok: !failed, message: failed ? state.connection.message : null, state }
       }),
       handle('fixly.setPollMinutes', async ({ minutes }) => {
         if (!validPollMinutes(minutes)) return this.outcome(false, '請輸入 1 到 1440 的整數。')
@@ -396,7 +393,31 @@ class FixlyWorker {
     await this.queueWrites
   }
 
-  /** Waits for a reload or poll in progress, so answers reflect it. */
+  // Panel reads have a short budget. Never cancel or replay the underlying
+  // operation on timeout. The normal publish path delivers the final state.
+  private async panelSnapshot(ready: Promise<void>): Promise<PanelState> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const synced = await Promise.race([
+        ready.then(() => true),
+        new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 350) })
+      ])
+      return synced ? this.state() : { ...this.state(), syncing: true }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  private async refreshPanel(): Promise<void> {
+    await this.settle()
+    if (this.stopped) return
+    this.needsRefresh = true
+    this.authFailed = false
+    await this.cycle()
+    await this.drainQueue()
+  }
+
+  /** Wait for a consistent state before mutations. */
   private async settle(): Promise<void> {
     await this.loading?.catch(() => undefined)
     await this.cycling?.catch(() => undefined)
@@ -717,7 +738,7 @@ class FixlyWorker {
         const firstPoll = this.cursor === null
         const answer = await pollEvents(connection, this.cursor)
         approvals = answer.approvals ?? []
-        changed = await this.absorb(connection, answer, firstPoll) || changed
+        changed = this.absorb(answer, firstPoll) || changed
         if (answer.events.length) {
           await this.saveQueue()
           await this.saveRuns()
@@ -884,9 +905,15 @@ class FixlyWorker {
     let finished = false
     for (const [project, board] of next) for (const card of board.review) {
       const run = this.runs[runKey(project, card.id)]
-      if (!run || run.state === 'done') continue
+      if (!run || (run.state === 'done' && !run.blocked && (!run.botStatus || run.botStatus === 'reported'))) continue
+      // A real submission on the board is authoritative, including manual
+      // review that cleared the assignee's block. Never scan comments for tokens.
+      delete run.blocked
       run.state = 'done'
-      if (run.botStatus) run.botStatus = 'reported'
+      if (run.botStatus) {
+        run.botStatus = 'reported'
+        void this.notify('Fixly：Bot 已回報，等待開卡人驗收', cardName(run))
+      }
       finished = true
     }
     if (finished) await this.saveRuns()
@@ -896,10 +923,10 @@ class FixlyWorker {
   }
 
   /** Notes what a page of events changes; true when the card lists need reading again. */
-  private async absorb(connection: Connection, page: EventPage, firstPoll: boolean): Promise<boolean> {
+  private absorb(page: EventPage, firstPoll: boolean): boolean {
     let changed = false
     for (const event of page.events) {
-      await this.followRun(connection, event)
+      this.followRun(event)
       if (!this.mapping[String(event.projectId)]) continue
       changed = true
       if (event.kind === 'card_created' && !firstPoll && event.cardId !== null) {
@@ -912,7 +939,7 @@ class FixlyWorker {
   }
 
   /** Keeps a run in step with its card being marked 無法處理 or resumed in Fixly. */
-  private async followRun(connection: Connection, event: EventPage['events'][number]): Promise<void> {
+  private followRun(event: EventPage['events'][number]): void {
     if (event.cardId === null) return
     const run = this.runs[runKey(event.projectId, event.cardId)]
     if (!run) return
@@ -927,19 +954,6 @@ class FixlyWorker {
         run.botStatus = 'claimed'
         run.state = 'working'
         run.claimant = event.actor
-      } else if (event.kind === 'comment_added' && run.marker && run.claimant && run.claimant === event.actor) {
-        // A progress note or a customer reply is not a completion signal.
-        let text: unknown
-        try {
-          text = await callTool(connection, 'get_card', { project_id: run.projectId, card_id: run.cardId })
-        } catch (error) {
-          if (!(error instanceof FixlyError && error.kind === 'tool')) throw error
-        }
-        if (typeof text === 'string' && text.includes(run.marker)) {
-          run.botStatus = 'reported'
-          run.state = 'done'
-          void this.notify('Fixly：Bot 已回報，等待開卡人驗收', label)
-        }
       } else if (['card_deleted', 'card_released', 'card_blocked'].includes(event.kind)) {
         run.botStatus = 'stopped'
         run.state = 'done'
@@ -1254,7 +1268,7 @@ class FixlyWorker {
         workspaceId, isolation, terminalId: null, startedAt: Date.now(), state: 'starting',
         ...(environment ? { remote: { environmentId: environment } } : {}),
         checkout: { path: destination.path, branch: destination.branch },
-        botStatus: 'pending', ...(finish === 'comment' ? { marker } : {})
+        botStatus: 'pending', marker
       }
       const brief = botBrief(route, destination, connection.origin, projectId, card.id, finish, isolation, marker, prompt)
       const label = project.name.replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 48)
@@ -1998,15 +2012,18 @@ class FixlyWorker {
       orcaProjectKey: key,
       orcaProjectLabel: mapped ? (orcaProject?.label ?? `${mapped.orcaProjectId}（${hostLabel(mapped.hostId)}）`) : null,
       orcaProjectMissing: Boolean(mapped && !orcaProject),
-      cards: (this.cards.get(project.id)?.open ?? [])
-        .map((card) => ({
+      cards: (this.cards.get(project.id)?.open ?? []).map((card) => {
+        const queued = this.queue.find(item => item.projectId === project.id && item.cardId === card.id)
+        return {
           ...card,
           dispatched: this.activeRun(project.id, card.id),
           url: origin ? cardUrl(origin, project.id, card.id) : '',
-          queued: this.queue.some(item => item.projectId === project.id && item.cardId === card.id),
+          queued: Boolean(queued),
           sending: this.starting.has(runKey(project.id, card.id)),
-          failure: this.queue.find(item => item.projectId === project.id && item.cardId === card.id)?.failure
-        }))
+          // The panel bridge only accepts JSON, including for cards with no dispatch error.
+          ...(queued?.failure ? { failure: queued.failure } : {})
+        }
+      })
       }
     })
     const review = this.projects.flatMap(project =>

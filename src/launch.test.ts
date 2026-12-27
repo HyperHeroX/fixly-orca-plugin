@@ -1,4 +1,4 @@
-import { agentPrompt } from './prompt.ts'
+import { agentPrompt, continuation, returnedWork } from './prompt.ts'
 import { botBrief } from './bots.ts'
 import { assert, test } from 'orca/testing'
 import { remoteAgentCommand, shellQuote, validModel, withAgentChoice, withoutPermissionBypass, withPermissionMode } from './launch.ts'
@@ -102,6 +102,21 @@ test('starts Codex with -m and model_reasoning_effort', () => {
   )
 })
 
+test('new assignments, returns and approved continuations distinguish followup, review and human intervention', () => {
+  const server = 'https://fixly.test'
+  for (const prompt of [
+    agentPrompt(server, 1, 22, 'resolve'),
+    returnedWork(server, 1, 22, '23', 'marker'),
+    continuation(server, 1, 22, '', 'approved', 'marker')
+  ]) {
+    assert.ok(prompt.includes('缺同版證據或仍可部分補驗時保留認領'))
+    assert.ok(prompt.includes('責任人、下一步與恢復條件'))
+    assert.ok(prompt.includes('remaining: human_intervention'))
+    assert.ok(prompt.includes('固定版本、裝置或環境') && prompt.includes('request_review: true'))
+    assert.ok(!prompt.includes('需要補充資料時以淺顯短句使用 report_blocked'))
+  }
+})
+
 test('all routes give reporters one clear pause note without private diagnostics or a completion marker', () => {
   const server = 'https://fixly.test'
   const target = { environment: 'remote', projectId: 'repo', selector: 'identity:qa', path: '/work/qa', branch: 'qa' }
@@ -119,7 +134,9 @@ test('all routes give reporters one clear pause note without private diagnostics
         const body = botBrief({ mode, lead: 'owner', members: mode === 'team' ? ['peer'] : [] },
           target, server, 1, 22, finish, isolation, 'REPORT_MARKER')
         assert.ok(body.includes(prompt))
-        assert.equal(body.includes('REPORT_MARKER'), finish === 'comment')
+        assert.ok(body.includes('REPORT_MARKER') && body.includes('直接結案時不可加上'))
+        assert.ok(body.includes('確定無關才填 na') && body.includes('不能漏報'))
+        assert.ok(body.includes('固定提交') && body.includes('已有失敗，不得送審'))
         assert.equal(body.includes('bot:peer'), mode === 'team')
         assert.equal(body.includes('總管或協調者'), mode === 'single')
         assert.ok(body.includes('不可用本機同名專案') && body.includes('不要傳遞憑證'))

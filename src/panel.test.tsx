@@ -730,3 +730,27 @@ test('active bot keeps the original chat and requires confirmation of interrupti
   assert.deepEqual(calls, ['chat', '123'])
   assert.deepEqual(view.errors, [])
 })
+
+test('an unavailable worker offers retry and a later push clears the warning', async () => {
+  let requests = 0
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => { requests++; throw new Error('unavailable') }
+  } }) })
+  assert.ok(view.find({ text: /確認 Fixly 已核准/ }))
+  await view.press({ role: 'button', text: '重新連線' })
+  assert.equal(requests, 2)
+  await view.post('fixly.state', sampleState())
+  assert.equal(view.find({ text: /確認 Fixly 已核准/ }), null)
+  assert.ok(view.find({ text: '手機版按鈕太小' }))
+})
+
+test('a startup snapshot does not ask for a new token during slow loading', async () => {
+  const first = sampleState({ syncing: true, hasToken: false })
+  first.connection.checkedAt = null
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => first
+  } }) })
+  assert.ok(view.find({ text: '重新讀取狀態' }))
+  await view.post('fixly.state', sampleState())
+  assert.ok(view.find({ text: '手機版按鈕太小' }))
+})
