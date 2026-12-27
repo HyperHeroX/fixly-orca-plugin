@@ -13,7 +13,10 @@ export type ConnectionState = 'unconfigured' | 'checking' | 'ok' | 'error'
 /** Orca's own status names, plus `starting` before the agent reports any. */
 export type RunState = 'starting' | 'working' | 'blocked' | 'waiting' | 'done'
 
+export type Checkpoint = { mode: string; state: string; step: string; eta: string; evidence: string; urgency: string; expected: string }
+
 export interface QueueCard {
+  work?: Checkpoint
   id: number
   /** The card's number as the board shows it (`#12`, `FX-12`); null on an older Fixly. */
   key: string | null
@@ -34,8 +37,8 @@ export interface QueueCard {
 }
 
 /** Eligibility is independent of the card's board position. */
-export function canAssign(card: Pick<QueueCard, 'assignee' | 'blockedReason' | 'dispatched'> & { queued?: boolean }): boolean {
-  return !card.assignee && !card.blockedReason && !card.dispatched && !card.queued
+export function canAssign(card: Pick<QueueCard, 'work' | 'assignee' | 'blockedReason' | 'dispatched'> & { queued?: boolean }): boolean {
+  return (!card.work || card.work.state === 'unassigned') && !card.assignee && !card.blockedReason && !card.dispatched && !card.queued
 }
 
 /** Explicit per-card actions only. Never used for bulk or automatic assignment. */
@@ -63,6 +66,8 @@ export type ProjectSettings = {
   finish: FinishMode
   permissions: PermissionSetting
   /** New cards in this project are handed to an agent without a press. */
+  dailyReview?: boolean
+  supervise?: boolean
   autoStart: boolean
 }
 
@@ -74,11 +79,14 @@ export interface ProjectSettingsChange {
   choice?: { agent: AgentName; model?: string; effort?: string }
   finish?: FinishMode
   permissions?: PermissionSetting
+  dailyReview?: boolean
+  supervise?: boolean
   autoStart?: boolean
 }
 
 /** On the Fixly board, including work started on another machine. Never an Orca launch. */
 export interface BoardProgress {
+  work?: Checkpoint
   reviewer?: string | null
   projectId: number
   cardId: number

@@ -472,9 +472,18 @@ test('the gear button opens the connection settings in place of the tabs, and cl
 test('only the official site says the plugin added it to the MCP servers of Orca', async () => {
   const text = '外掛已把 fixly 加入這台 Orca 的 MCP servers。到 Orca 的 Settings → MCP servers 登入一次，Orca 裡的代理開新對話後就能使用。已經登入的代理不必再做下面的設定。'
   for (const server of ['https://fixly.ing', 'https://fixly.test']) {
-    view = await mount(panel, { host: mockHost({ requests: { 'fixly.state': () => sampleState({ server, serverInput: server }) } }) })
+    const connectionHost = mockHost({ requests: { 'fixly.state': () => sampleState({ server, serverInput: server }) } })
+    view = await mount(panel, { host: connectionHost })
     await view.press({ role: 'button', label: '設定' })
     assert.equal(Boolean(view.find({ text })), server === 'https://fixly.ing')
+    const manage = { role: 'button', text: '管理 MCP 連線' } as const
+    assert.equal(Boolean(view.find(manage)), server === 'https://fixly.ing')
+    if (server === 'https://fixly.ing') {
+      await view.press(manage)
+      assert.deepEqual(connectionHost.calls.filter(call => call.method === 'shell.openExternal').map(call => call.params),
+        [{ url: 'https://fixly.ing/account/keys' }])
+    }
+    assert.equal(Boolean(view.find({ text: 'Fixly 0.70 起，新登入會跟隨帳號現在及未來的專案權限。舊連線可在「我的 API Key」切換。新增專案不會自動派工。' })), server === 'https://fixly.ing')
   }
 })
 

@@ -316,6 +316,7 @@ function ManualActions(current: PanelState, project: QueueProject, card: QueueCa
   const projectId = project.projectId
   const cardId = 'id' in card ? card.id : card.cardId
   const run = current.runs.find(r => r.projectId === projectId && r.cardId === cardId)
+  if (card.work && ["decision", "paused", "deletion"].includes(card.work.state)) return null
   if (card.blockedReason || ('id' in card && (card.dispatched || card.queued)) || (run && run.state !== 'done')) return null
   const mine = isMine(card.assignee, current.connection.login)
   if (!mine && ('id' in card || card.assignee || !project.settings.bot)) return null
@@ -386,6 +387,7 @@ function CardRow(current: PanelState, project: QueueProject, card: QueueCard, di
           {card.attachments > 0 ? <Text muted size="xs">{t(`附件 ${card.attachments}`, `Attachments: ${card.attachments}`)}</Text> : null}
           {card.comments > 0 ? <Text muted size="xs">{t(`留言 ${card.comments}`, `Comments: ${card.comments}`)}</Text> : null}
         </Row>
+        {WorkInfo(card.work)}
         {card.assignee ? <Text muted size="xs">{card.assignee}</Text> : null}
         {card.failure && !card.sending ? <Stack gap="xs">
           <Text size="sm">{diagnostic(card.failure.reason)}</Text>
@@ -514,10 +516,30 @@ function Blocker(reason: string) {
   )
 }
 
+function WorkInfo(work: BoardProgress['work']) {
+  if (!work) return null
+  const labels: Record<string, string> = {
+    missing: t('缺下一步', 'No plan'), recheck: t('重查阻礙', 'Recheck blocker'),
+    verify: t('核對續辦狀態', 'Verify handoff'), overdue: t('回報逾時', 'Overdue'),
+    stalled: t('逾 24 小時未回報', 'Stalled'), team_followup: t('待團隊續辦', 'Team follow-up'),
+    decision: t('待決策', 'Decision needed'), paused: t('明確暫停', 'Paused'),
+    working: t('執行中', 'Working'), due: t('續辦時間已到', 'Follow-up due'),
+    sending: t('續辦派送中', 'Dispatching'), deletion: t('待同意刪除', 'Pending deletion')
+  }
+  const eta = Date.parse(work.eta)
+  return <Stack gap="xs">
+    <Text size="sm">{[Object.hasOwn(labels, work.state) ? labels[work.state] : '', work.urgency, work.expected].filter(Boolean).join(' · ')}</Text>
+    {work.step ? <Text size="sm">{t('下一步 ', 'Next ') + work.step}</Text> : null}
+    {work.evidence ? <Text muted size="xs">{work.evidence}</Text> : null}
+    {Number.isFinite(eta) ? <Text muted size="xs">{t('約定回報 ', 'Checkpoint ') + new Date(eta).toLocaleString()}</Text> : null}
+  </Stack>
+}
+
 function BoardInfo(card: BoardProgress) {
   return (
     <Stack gap="xs">
       <Text muted size="xs">{[card.projectName, card.listName, card.assignee].filter(Boolean).join(' · ')}</Text>
+      {WorkInfo(card.work)}
       {card.blockedReason ? Blocker(card.blockedReason) : null}
     </Stack>
   )
@@ -959,6 +981,18 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
           <Text size="sm">{t('如果 Orca 的 agent 參數含有略過權限的選項，卡片裡回報者寫的內容可能讓 agent 在你的電腦上直接執行指令。', 'If Orca allows permission bypass, instructions in a card could make the agent run commands on your computer.')}</Text>
         </Callout>
       ) : null}
+      {settings.bot ? <Switch
+        label={t('每日請負責 Bot 唯讀巡檢待追蹤卡片', 'Daily read-only exception review by the lead bot')}
+        checked={settings.dailyReview === true}
+        disabled={working || (!settings.dailyReview && Boolean(botProblem(project, current)))}
+        onChange={(checked) => changeProject(project.projectId, { dailyReview: checked })}
+      /> : null}
+      {settings.bot ? <Switch
+        label={t('允許原 Bot 定時續辦已排程的卡片', 'Allow scheduled follow-ups in the original bot chat')}
+        checked={settings.supervise === true}
+        disabled={working || (!settings.supervise && Boolean(botProblem(project, current)))}
+        onChange={(checked) => changeProject(project.projectId, { supervise: checked })}
+      /> : null}
       <Switch
         label={settings.bot ? t('新卡片自動交給 Bot', 'Automatically assign new cards to bots') : t('新卡片自動交給 agent', 'Auto-start agents on new cards')}
         checked={settings.autoStart}
@@ -1144,6 +1178,8 @@ function SettingsView(current: PanelState) {
       {current.server === 'https://fixly.ing' ? (
         <Callout title={t('用登入連接，不需金鑰', 'Connect by signing in, no key needed')}>
           <Text size="sm">{t('外掛已把 fixly 加入這台 Orca 的 MCP servers。到 Orca 的 Settings → MCP servers 登入一次，Orca 裡的代理開新對話後就能使用。已經登入的代理不必再做下面的設定。', 'The plugin added fixly to this Orca’s MCP servers. Sign in once under Settings → MCP servers in Orca; agents in Orca can use it from their next chat. Agents connected this way do not need the setup below.')}</Text>
+          <Text size="sm">{t('Fixly 0.70 起，新登入會跟隨帳號現在及未來的專案權限。舊連線可在「我的 API Key」切換。新增專案不會自動派工。', 'From Fixly 0.70, new sign-ins follow current and future project access. Upgrade an older connection under My API keys. New projects do not enable automatic dispatch.')}</Text>
+          <Button size="sm" icon="open-external" onPress={() => openInFixly(`${current.server}/account/keys`)}>{t('管理 MCP 連線', 'Manage MCP connections')}</Button>
         </Callout>
       ) : null}
       <Text muted size="sm">{t('使用同一把 API Key。若原本只有唯讀權限，請先到 Fixly「我的 API Key」啟用 MCP 共用。只在信任的主機上設定。', 'Use the same API key. For read-only keys, first enable MCP sharing under My API keys in Fixly. Only configure trusted hosts.')}</Text>

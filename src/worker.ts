@@ -45,7 +45,7 @@ import {
   type AgentChoice,
   type PermissionMode
 } from './launch.ts'
-import { agentPrompt, continuation, returnedWork, cardUrl, promptMarker, workspaceName, type Finish } from './prompt.ts'
+import { agentPrompt, continuation, reviewBrief, scheduledWork, scheduleRule, returnedWork, cardUrl, promptMarker, workspaceName, type Finish } from './prompt.ts'
 import { applyChange, botId, choiceOf, copySettings, defaultProjectSettings, readAllSettings } from './project-settings.ts'
 import type {
   BotOption,
@@ -169,6 +169,8 @@ function choiceLabel(choice: AgentChoice): string {
 }
 
 type Run = {
+  // Derived only from the current board. A parked bot retains its chat and workspace.
+  parked?: boolean
   botStatus?: RunView['botStatus']
   chat?: { lead: string; subject: string }
   checkout?: { path: string; branch: string | null }
@@ -242,6 +244,7 @@ const tokenKey = (origin: string) => `token:${origin}`
 const mcpHostsKey = (origin: string) => `mcpHosts:${origin}`
 const cursorKey = (origin: string) => `cursor:${origin}`
 const mappingKey = (origin: string) => `mapping:${origin}`
+const watchKey = (origin: string) => 'supervision:' + origin
 const runsKey = (origin: string) => `runs:${origin}`
 const settingsKey = (origin: string) => `projectSettings:${origin}`
 
@@ -776,7 +779,7 @@ class FixlyWorker {
     const target = this.mapping[String(projectId)]
     const cli = orcaCli()
     if (!cli || !run || !target || this.starting.has(key) || run.blocked ||
-        (run.state === 'done' && this.activeCount() >= this.config.maxAgents)) return
+        ((run.state === 'done' || run.parked) && this.activeCount() >= this.config.maxAgents)) return
     const host = hostOf(target.hostId)
     const environment = run.remote?.environmentId ?? 'local'
     if (host !== (run.remote ? RUNTIME + environment : 'local') || (run.remote && !this.config.remoteProjects)) return
@@ -784,12 +787,15 @@ class FixlyWorker {
       other.remote?.environmentId === run.remote?.environmentId && other.state !== 'done')) return
     const route = this.settingsFor(projectId).bot
     const original = run.chat
+    if (approval.followup && (!this.settingsFor(projectId).supervise || !approval.marker ||
+        run.botStatus !== 'claimed' || (!run.parked && run.state !== 'working') || !isMine(run.claimant, this.connection.login))) return
     if (approval.marker && (!original || run.marker !== approval.marker)) return
     if (run.claimant && !isMine(run.claimant, this.connection.login)) return
     if (original ? route?.lead !== original.lead || !['reported', 'claimed', 'stopped', 'unknown'].includes(run.botStatus ?? '')
       : route || run.botStatus || !run.terminalId?.startsWith('term_')) return
     const current = () => !this.stopped && !this.clearingCredentials && connection.origin === this.config.origin &&
       connection.token === this.token && this.runs[key] === run && this.mapping[String(projectId)] === target &&
+      (!approval.followup || this.settingsFor(projectId).supervise) &&
       JSON.stringify(route) === JSON.stringify(this.settingsFor(projectId).bot)
     let claimed = false
     let delivered = false
@@ -829,16 +835,19 @@ class FixlyWorker {
       claimed = true
       if (!current()) throw new Error('Target changed')
       const marker = '<!-- fixly-report-' + randomUUID() + ' -->'
-      const brief = approval.marker
+      const brief = approval.followup ? scheduledWork(connection.origin, projectId, cardId, approval.id, marker)
+        : approval.marker
         ? returnedWork(connection.origin, projectId, cardId, payload.commentId!, marker)
         : continuation(connection.origin, projectId, cardId, payload.prompt, payload.instruction, marker)
-      const subject = 'Fixly ' + projectId + '-' + cardId + (approval.marker ? ' return ' : ' approval ') + approval.id
+      const subject = 'Fixly ' + projectId + '-' + cardId + (approval.followup ? ' checkpoint ' : approval.marker ? ' return ' : ' approval ') + approval.id
       if (original) {
+        delete run.parked
         run.marker = marker
         run.botStatus = 'pending'
         run.state = 'starting'
         await this.saveRuns()
-        await handOff(cli, sender, original.lead, subject, brief, async () => {
+        await handOff(cli, sender, original.lead, subject,
+          !approval.followup && this.settingsFor(projectId).supervise ? brief + '\n' + scheduleRule : brief, async () => {
           if (!current()) throw new Error('Target changed')
         }, chat)
         run.botStatus = 'claimed'
@@ -852,7 +861,7 @@ class FixlyWorker {
       run.state = 'working'
       run.startedAt = Date.now()
       await this.saveRuns()
-      void this.notify(approval.marker ? 'Fixly：已將退回通知送至原 Bot 對話' : 'Fixly：已將核准內容送至原對話', cardName(run))
+      void this.notify(approval.followup ? 'Fixly：已送回原 Bot 定時續辦' : approval.marker ? 'Fixly：已將退回通知送至原 Bot 對話' : 'Fixly：已將核准內容送至原對話', cardName(run))
     } catch {
       if (claimed && !delivered && original) {
         run.botStatus = 'unknown'
@@ -901,6 +910,19 @@ class FixlyWorker {
       this.queue = waiting
       await this.saveQueue()
     }
+    // Waiting for a decision or a scheduled checkpoint must not starve other work.
+    for (const [project, board] of next) for (const card of [...board.progress, ...board.open]) {
+      const run = this.runs[runKey(project, card.id)]
+      if (!run || run.botStatus !== 'claimed' || run.state === 'done' || !isMine(card.assignee, answer.login)) continue
+      if (card.work && ['paused', 'decision', 'team_followup', 'due', 'verify', 'overdue'].includes(card.work.state)
+        && (card.work.state !== 'overdue' || card.work.mode === 'team_followup')) {
+        run.parked = true
+        run.state = 'waiting'
+      } else if (card.work?.state === 'working' && run.state === 'waiting') {
+        delete run.parked
+        run.state = 'working'
+      }
+    }
     // Reconcile after a restart as well as on events. Review never consumes a work slot.
     let finished = false
     for (const [project, board] of next) for (const card of board.review) {
@@ -920,6 +942,53 @@ class FixlyWorker {
     this.lastRefresh = Date.now()
     this.needsRefresh = false
     await this.loadOrcaProjects()
+    await this.reviewExceptions(connection, next)
+  }
+
+  // Read-only triage is independent of the original chat. It can cover legacy
+  // assignments but cannot dispatch work or authorize a continuation.
+  private async reviewExceptions(connection: Connection, boards: Map<number, BoardCards>): Promise<void> {
+    const storage = watchKey(connection.origin)
+    const stored = await this.orca.storage.get(storage).catch(() => undefined)
+    const last: Record<string, number> = {}
+    if (isRecord(stored)) for (const [key, when] of Object.entries(stored)) {
+      if (typeof when === 'number' && Date.now() - when < 86_400_000) last[key] = when
+    }
+    for (const [id, board] of boards) {
+      const alerts = [...board.progress, ...board.open].filter(card => card.work &&
+        ['missing', 'overdue', 'stalled', 'verify', 'recheck', 'due'].includes(card.work.state))
+      const mapping = this.mapping[String(id)]
+      if (!alerts.length || !mapping || this.stopped || this.clearingCredentials || connection.token !== this.token) continue
+      const key = String(id)
+      if (!last[key]) {
+        last[key] = Date.now()
+        void this.notify('Fixly：' + (this.projects.find(p => p.id === id)?.name ?? key) + ' 有 ' + alerts.length + ' 張卡待追蹤',
+          alerts.slice(0, 10).map(card => card.key ?? String(card.id)).join('、') + '。請核對進度及阻礙。')
+        await this.orca.storage.set(storage, last)
+      }
+      const lead = this.settingsFor(id).bot?.lead
+      const cli = orcaCli()
+      const review = 'daily:' + id
+      if (!cli || !lead || last[review] || !this.settingsFor(id).dailyReview) continue
+      try {
+        if (!(await listBots(cli)).some(bot => bot.id === lead && !bot.paused)) continue
+        const sender = (await this.workspaceRows(true)).find(w => hostOf(w.hostId) === 'local' && w.id)
+        if (!sender) continue
+        const current = () => !this.stopped && !this.clearingCredentials && this.mapping[key] === mapping &&
+          connection.origin === this.config.origin && connection.token === this.token &&
+          this.settingsFor(id).dailyReview && this.settingsFor(id).bot?.lead === lead
+        if (!current()) continue
+        await handOff(cli, sender.id, lead, 'Fixly daily review ' + id, reviewBrief(connection.origin, id), async () => {
+          if (!current()) throw new Error('Settings changed')
+          // Persist before handoff. An uncertain send is never retried this day.
+          last[review] = Date.now()
+          await this.orca.storage.set(storage, last)
+          if (!current()) throw new Error('Settings changed')
+        })
+      } catch {
+        if (last[review]) void this.notify('Fixly：請確認巡檢對話', '專案 ' + id)
+      }
+    }
   }
 
   /** Notes what a page of events changes; true when the card lists need reading again. */
@@ -1049,7 +1118,7 @@ class FixlyWorker {
         }))
         await this.saveMcpHosts(origin, forget ? [] : cleanup.pending)
         if (forget) {
-          for (const key of [cursorKey(origin), mappingKey(origin), settingsKey(origin), runsKey(origin), queueKey(origin)]) {
+          for (const key of [cursorKey(origin), mappingKey(origin), settingsKey(origin), runsKey(origin), watchKey(origin), queueKey(origin)]) {
             await this.orca.storage.delete(key)
           }
         }
@@ -1086,6 +1155,11 @@ class FixlyWorker {
       }
     }
     if (previous && projectKey(previous.orcaProjectId, previous.hostId) !== orcaProjectKey) {
+      const settings = copySettings(this.settingsFor(id))
+      delete settings.dailyReview
+      delete settings.supervise
+      this.projectSettings = { ...(this.projectSettings ?? {}), [String(id)]: settings }
+      await this.orca.storage.set(settingsKey(origin), this.projectSettings)
       // An earlier assignment must never migrate to a different checkout.
       this.queue = this.queue.filter(item => item.projectId !== id)
       await this.saveQueue()
@@ -1271,6 +1345,7 @@ class FixlyWorker {
         botStatus: 'pending', marker
       }
       const brief = botBrief(route, destination, connection.origin, projectId, card.id, finish, isolation, marker, prompt)
+        + (this.settingsFor(projectId).supervise ? '\n' + scheduleRule : '')
       const label = project.name.replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 48)
       const subject = `Fixly ${projectId}-${card.id} · ${suffix} · ${label}`
       run.chat = { lead: lead.id, subject }
@@ -1328,6 +1403,7 @@ class FixlyWorker {
     if (!project || login !== this.connection.login) return null
     const board = await this.readBoard(connection, project)
     const card = board?.[manual.stage].find(c => c.id === cardId)
+    if (card?.work && ['decision', 'paused', 'deletion'].includes(card.work.state)) return null
     if (!card || card.blockedReason || card.assignee !== manual.owner || this.activeRun(projectId, cardId)) return null
     return isMine(card.assignee, login) || (manual.stage === 'progress' && !card.assignee) ? card : null
   }
@@ -1613,7 +1689,7 @@ class FixlyWorker {
 
   private activeCount(): number {
     const keys = new Set(this.starting)
-    for (const [key, run] of Object.entries(this.runs)) if (ACTIVE_STATES.has(run.state)) keys.add(key)
+    for (const [key, run] of Object.entries(this.runs)) if (!run.parked && ACTIVE_STATES.has(run.state)) keys.add(key)
     return keys.size
   }
 
@@ -1998,6 +2074,7 @@ class FixlyWorker {
       projectId: project.id, projectName: project.name, cardId: card.id,
       key: card.key, title: card.title, listName: card.listName,
       assignee: card.assignee, blockedReason: card.blockedReason,
+      ...(card.work ? { work: card.work } : {}),
       url: origin ? cardUrl(origin, project.id, card.id) : ''
     })
     const projects = this.projects.map((project) => {

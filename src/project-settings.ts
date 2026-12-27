@@ -75,6 +75,8 @@ export function readSettings(value: unknown): ProjectSettings {
     choices: { claude: readChoice(choices.claude), codex: readChoice(choices.codex) },
     finish: finishMode(value.finish) ?? base.finish,
     permissions: permissionMode(value.permissions) ?? base.permissions,
+    ...(value.dailyReview === true && botRoute(value.bot)?.lead ? { dailyReview: true } : {}),
+    ...(value.supervise === true && botRoute(value.bot)?.lead ? { supervise: true } : {}),
     autoStart: typeof value.autoStart === 'boolean' ? value.autoStart : base.autoStart
   }
 }
@@ -114,6 +116,24 @@ export function applyChange(settings: ProjectSettings, change: unknown): { ok: t
     const permissions = permissionMode(change.permissions)
     if (!permissions) return { ok: false, reason: '權限設定不正確。' }
     next.permissions = permissions
+  }
+  if (!next.bot || change.bot !== undefined) {
+    delete next.supervise
+    delete next.dailyReview
+  }
+  if (change.dailyReview !== undefined) {
+    if (typeof change.dailyReview !== 'boolean' || (change.dailyReview && !next.bot?.lead)) {
+      return { ok: false, reason: '巡檢需要指定負責 Bot。' }
+    }
+    if (change.dailyReview) next.dailyReview = true
+    else delete next.dailyReview
+  }
+  if (change.supervise !== undefined) {
+    if (typeof change.supervise !== 'boolean' || (change.supervise && !next.bot?.lead)) {
+      return { ok: false, reason: '定時續辦需要指定負責 Bot。' }
+    }
+    if (change.supervise) next.supervise = true
+    else delete next.supervise
   }
   if (change.autoStart !== undefined) {
     if (typeof change.autoStart !== 'boolean') return { ok: false, reason: '自動開工設定不正確。' }

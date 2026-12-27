@@ -242,6 +242,7 @@ export interface ProjectsAnswer {
 }
 
 export interface CardSummary {
+  work?: import('./protocol.ts').Checkpoint
   reviewer?: string | null
   listId: number | null
   assignee: string | null
@@ -300,7 +301,13 @@ export function parseCards(value: unknown): CardSummary[] {
     const cardId = id(item.id)
     if (cardId === null) continue
     const created = typeof item.created === 'string' ? Date.parse(item.created) : Number.NaN
+    const work = isRecord(item.work) ? item.work : null
     cards.push({
+      ...(work ? { work: {
+        mode: plainText(work.mode, 32), state: plainText(work.state, 32), step: plainText(work.next_step, 240),
+        evidence: plainText(work.evidence, 200), eta: plainText(work.eta, 48),
+        urgency: plainText(work.urgency, 10), expected: plainText(work.expected_on, 10)
+      } } : {}),
       id: cardId,
       listId: id(item.list_id),
       ...(plainText(item.reviewer, 320) ? { reviewer: plainText(item.reviewer, 320) } : {}),
@@ -329,10 +336,23 @@ export interface BoardCards {
 
 /** Read one board snapshot for all activity tabs. Use list stages, independent of list names or locale. */
 export async function listBoardCards(connection: Connection, project: FixlyProject): Promise<BoardCards> {
-  const fetchCards = async (listId?: number) => parseCards(await callTool(connection, 'list_cards', {
-    project_id: project.id, unclaimed_only: false, include_resolved: false,
-    ...(listId === undefined ? {} : { list_id: listId })
-  }))
+  const fetchCards = async (listId?: number) => {
+    const rows = new Map<number, CardSummary>()
+    let offset = 0
+    for (;;) {
+      const page = await callTool(connection, 'list_cards', {
+        project_id: project.id, unclaimed_only: false, include_resolved: false,
+        ...(offset ? { offset } : {}), ...(listId === undefined ? {} : { list_id: listId })
+      })
+      const prior = rows.size
+      for (const card of parseCards(page)) rows.set(card.id, card)
+      if (!isRecord(page) || page.next_offset == null) return [...rows.values()]
+      if (page.next_offset !== offset + 300 || prior === rows.size || offset >= 30000) {
+        throw new FixlyError('protocol', 'Fixly 分頁異常，請縮小查詢範圍。')
+      }
+      offset += 300
+    }
+  }
   const stages = new Map(project.lists.map(list => [list.id, list.stage]))
   const cards = await fetchCards()
   // Fixly caps a result at 300. A full first list must not hide later lists.
@@ -394,12 +414,13 @@ export interface Activity {
   cardTitle: string
 }
 
-export type Approval = { id: string; projectId: number; cardId: number; marker?: string }
+export type Approval = { id: string; projectId: number; cardId: number; marker?: string; followup?: true }
 
 export async function receipt(connection: Connection, approval: Approval, status: 'sending' | 'sent' | 'unknown') {
-  const name = approval.marker ? 'fixly.review.return' : 'fixly.ai.approval'
+  const name = approval.followup ? 'fixly.work.followup' : approval.marker ? 'fixly.review.return' : 'fixly.ai.approval'
   const result = await rpc(connection, 'events/receipt', name, { name, ...approval, status })
   const payload = isRecord(result) && isRecord(result.delivery) ? result.delivery : null
+  if (approval.followup) return payload?.checkpoint === approval.id ? { prompt: '', instruction: '' } : null
   if (approval.marker) {
     return payload && typeof payload.commentId === 'string' && /^[1-9]\d{0,18}$/.test(payload.commentId)
       ? { commentId: payload.commentId, prompt: '', instruction: '' } : null
@@ -437,11 +458,14 @@ export function parseEventPage(value: unknown): EventPage {
     if (projectId && cardId) approvals.push({ id: item.id, projectId, cardId })
   }
   // A return is always bound to the exact prior report. Invalid entries must never become approvals.
-  if (Array.isArray(value.returns)) for (const item of value.returns) {
-    if (!isRecord(item) || typeof item.id !== 'string' || !/^[1-9]\d{0,18}$/.test(item.id) ||
-        typeof item.marker !== 'string' || !/^<!-- fixly-report-[0-9a-f-]{36} -->$/.test(item.marker)) continue
-    const projectId = id(item.projectId), cardId = id(item.cardId)
-    if (projectId && cardId) approvals.push({ id: item.id, projectId, cardId, marker: item.marker })
+  for (const [items, followup] of [[value.returns, false], [value.followups, true]] as const) {
+    if (!Array.isArray(items)) continue
+    for (const item of items) {
+      if (!isRecord(item) || typeof item.id !== 'string' || !/^[1-9]\d{0,18}$/.test(item.id) ||
+          typeof item.marker !== 'string' || !/^<!-- fixly-report-[0-9a-f-]{36} -->$/.test(item.marker)) continue
+      const projectId = id(item.projectId), cardId = id(item.cardId)
+      if (projectId && cardId) approvals.push({ id: item.id, projectId, cardId, marker: item.marker, ...(followup ? { followup: true as const } : {}) })
+    }
   }
   return { cursor: value.cursor, events, ...(approvals.length ? { approvals } : {}), hasMore: value.hasMore === true, nextPollMs: next }
 }
@@ -452,6 +476,6 @@ export function parseEventPage(value: unknown): EventPage {
  * position and no events, so nothing that happened before is replayed.
  */
 export async function pollEvents(connection: Connection, cursor: string | null): Promise<EventPage> {
-  const result = await rpc(connection, 'events/poll', EVENT_NAME, { name: EVENT_NAME, arguments: {}, cursor, fixlyApprovals: true, fixlyReturns: true })
+  const result = await rpc(connection, 'events/poll', EVENT_NAME, { name: EVENT_NAME, arguments: {}, cursor, fixlyApprovals: true, fixlyReturns: true, fixlyFollowups: true })
   return parseEventPage(result)
 }

@@ -29,6 +29,7 @@ interface Request {
 }
 
 interface FakeFixly {
+  followups?: { id: string; projectId: number; cardId: number; marker: string }[]
   returns?: { id: string; projectId: number; cardId: number; marker: string }[]
   approvals?: { id: string; projectId: number; cardId: number }[]
   received?: string[]
@@ -84,6 +85,12 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
     if (body.method === 'events/receipt') {
       const { id, status } = body.params
       const prev = fake.received ??= []
+      if (body.params.name === 'fixly.work.followup') {
+        const claimed = status === 'sending' && !prev.includes('sending') &&
+          fake.followups?.some(item => item.id === id && item.marker === body.params.marker)
+        prev.push(status)
+        return sse(body.id, claimed ? { delivery: { checkpoint: id } } : {})
+      }
       if (body.params.name === 'fixly.review.return') {
         const claimed = status === 'sending' && !prev.includes('sending') &&
           fake.returns?.some(item => item.id === id && item.marker === body.params.marker)
@@ -96,7 +103,7 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
     }
     if (body.method === 'events/poll') {
       const events = body.params.cursor === null ? [] : fake.events.splice(0)
-      return sse(body.id, { returns: body.params.fixlyReturns ? fake.returns : undefined, approvals: body.params.fixlyApprovals ? fake.approvals : undefined, cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
+      return sse(body.id, { followups: body.params.fixlyFollowups ? fake.followups : undefined, returns: body.params.fixlyReturns ? fake.returns : undefined, approvals: body.params.fixlyApprovals ? fake.approvals : undefined, cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
     }
     if (body.params.name === 'release_card') {
       const { project_id, card_id } = body.params.arguments
@@ -1871,4 +1878,74 @@ test('slow polling returns a bounded snapshot, coalesces refresh and publishes r
   assert.equal(ready.projects[0].cards.length, 1)
   assert.equal(fake.seen.filter(r => r.name === 'list_projects').length, 2)
   assert.ok(worker.posts.some(p => p.event === 'fixly.state' && (p.payload as typeof ready).connection.state === 'ok'))
+})
+
+test('scheduled checkpoints require opt-in, matching claim and checkout, then resume once in the same chat', async () => {
+  const fake = fakeFixly()
+  const cli = pairedBotCli()
+  const mock = connected()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'runtime:' + ENV + '|repo-shop' })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single, autoStart: false } })
+  assert.ok((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok)
+  const body = (i: number) => cli.sent[i][cli.sent[i].indexOf('--body') + 1]
+  const marker = body(0).match(/<!-- fixly-report-[a-f0-9-]+ -->/)![0]
+  fake.cards[1] = [{ ...card(4,'SECRET'), assignee: 'agent@example.com', work: { state: 'due', next_step: 'UNTRUSTED' } }]
+  fake.events.push({ data: { kind: 'card_claimed', project_id: 1, card_id: '4', actor: 'agent@example.com' } })
+  fake.followups = [{ id: '9', projectId: 1, cardId: 4, marker }]
+  await worker.request('fixly.refresh')
+  assert.equal(cli.sent.length, 1)
+  cli.control.wrongBranch = true
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { supervise: true } })
+  await worker.request('fixly.refresh')
+  assert.equal(fake.received?.length ?? 0, 0)
+  cli.control.wrongBranch = false
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.refresh')
+  assert.equal(cli.sent.length, 2)
+  assert.equal(cli.sent[1][cli.sent[1].indexOf('--chat') + 1], peer)
+  assert.ok(body(1).includes('id=9') && body(1).includes('report_progress'))
+  assert.ok(!body(1).includes('UNTRUSTED') && !body(1).includes(marker))
+  assert.deepEqual(fake.received, ['sending', 'sent'])
+  assert.equal(cli.remote.of('worktree', 'create').length, 1)
+})
+
+test('a daily read-only review covers old exceptions, respects opt-in and survives restart', async () => {
+  const fake = fakeFixly()
+  fake.cards[1] = [{ ...card(4, 'PRIVATE'), assignee: 'agent@example.com', work: { state: 'recheck' } }]
+  const cli = pairedBotCli()
+  const mock = connected()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'runtime:' + ENV + '|repo-shop' })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single, autoStart: false } })
+  await worker.request('fixly.refresh')
+  assert.equal(cli.sent.length, 0)
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { dailyReview: true } })
+  await worker.request('fixly.refresh')
+  await worker.deactivate()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.refresh')
+  assert.equal(cli.sent.length, 1)
+  const brief = cli.sent[0][cli.sent[0].indexOf('--body') + 1]
+  assert.ok(brief.includes('唯讀巡檢') && brief.includes('project_id=1') && !brief.includes('PRIVATE'))
+  assert.equal(cli.remote.of('worktree', 'create').length, 0)
+})
+
+test('parking a claimed card releases capacity for another card without losing the original chat', async () => {
+  const fake = fakeFixly()
+  const cli = botHost()
+  const mock = host({
+    isolated: true, settings: { maxAgents: 1 }, secrets: { [`token:${ORIGIN}`]: TOKEN },
+    storage: { [`mapping:${ORIGIN}`]: { '1': { orcaProjectId: 'repo-1', hostId: 'local' } } }
+  })
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.projectSettings', { projectId: 1, change: { bot: single, autoStart: false } })
+  assert.ok((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok)
+  fake.cards[1] = [{ ...card(4,'A'), assignee: 'agent@example.com', work: { state: 'paused' } }, card(7, 'B')]
+  fake.events.push({ data: { kind: 'card_claimed', project_id: 1, card_id: '4', actor: 'agent@example.com' } })
+  const state = (await worker.request('fixly.refresh')).state
+  assert.equal(state.runs[0].state, 'waiting')
+  assert.ok(state.runs[0].hasChat)
+  assert.ok((await worker.request('fixly.start', { projectId: 1, cardId: 7 })).ok)
+  assert.equal(cli.sends().length, 2)
 })
