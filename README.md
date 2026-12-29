@@ -159,7 +159,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 - **新卡片自動交給 agent**（每個專案各自設定，預設開啟）：對應專案出現新卡片時，外掛自動開工作區並啟動 agent。既有的卡片不會自動開始，可按專案上的「全部交給 agent」一次排入。
 - **同時處理上限**（預設 2，所有專案合計）可在「專案 → 最多同時處理的卡片數（Bot 與 agent）」選擇 1 到 8。每個主控 Bot 團隊占一張卡片名額，其餘卡片排隊等候。
-- **agent 的權限**（每個專案各自設定，預設 auto mode）：Claude Code 以 `--permission-mode auto` 啟動，一般動作自動執行，高風險動作與疑似提示注入會被擋下；並加上 `--no-chrome`，不使用你已登入的瀏覽器。Codex 以 `--sandbox workspace-write --ask-for-approval never` 啟動（只能改工作區、不詢問）。也可改為「每個動作都確認」或「沿用 Orca 的 agent 參數」。
+- **agent 的權限**（每個專案各自設定，預設 auto mode）：Claude Code 以 `--permission-mode auto` 啟動，一般動作自動執行，高風險動作與疑似提示注入會被擋下；並加上 `--no-chrome`，不使用你已登入的瀏覽器。Codex 以 `--sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review` 啟動，保留工作區沙箱，符合條件的指令與 MCP 請求會交給 Codex 自動審查。請使用支援自動審查的 Codex 版本。審查拒絕或無法完成時，操作不會執行。首次啟動的 hooks 信任仍由使用者決定。也可改為「每個動作都確認」或「沿用 Orca 的 agent 參數」。
 
 ### 模型與思考能力
 
@@ -186,7 +186,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 在 Orca 把專案加入到 SSH 主機時，專案存在該主機上執行的 Orca（配對的遠端 Orca，environment）。Orca 1.4.301 的外掛 API 只列出、只能操作本機的專案，所以外掛改用 Orca 內附的 `orca` CLI（`--environment`）處理遠端專案：
 
 - **列出**：`environment list` 與各伺服器的 `repo list`，在專案對應中標示為「遠端 Orca <名稱> · <路徑>」。背景載入並快取 60 秒；只在連上 Fixly 後才查詢。可在「專案」分頁的共用設定關閉「列出遠端 Orca（SSH 主機）上的專案」。
-- **交給 agent**（agent、模型、思考能力、權限與完成方式取自卡片所屬專案的設定）：`worktree create --no-parent` 建立 `fixly-<專案>-<卡片>` 工作區（資料夾專案則用專案本身的資料夾），再以 `terminal create` 開一個名為「Fixly #<卡片>」的終端機執行外掛自己組的指令：`claude --permission-mode auto --no-chrome -- '<指令>'`（Codex：`codex --sandbox workspace-write --ask-for-approval never '<指令>'`）；有指定模型或思考能力時加上對應參數，例如 `claude --permission-mode auto --no-chrome --model 'opus' --effort high -- '<指令>'`。**不沿用遠端 Orca 的 agent 參數**，因為實測遠端 Orca 也以 `--dangerously-skip-permissions` 啟動 Claude Code，而本機的 hook 管不到遠端的啟動。
+- **交給 agent**（agent、模型、思考能力、權限與完成方式取自卡片所屬專案的設定）：`worktree create --no-parent` 建立 `fixly-<專案>-<卡片>` 工作區（資料夾專案則用專案本身的資料夾），再以 `terminal create` 開一個名為「Fixly #<卡片>」的終端機執行外掛自己組的指令：`claude --permission-mode auto --no-chrome -- '<指令>'`（Codex：`codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review '<指令>'`）；有指定模型或思考能力時加上對應參數，例如 `claude --permission-mode auto --no-chrome --model 'opus' --effort high -- '<指令>'`。**不沿用遠端 Orca 的 agent 參數**，因為實測遠端 Orca 也以 `--dangerously-skip-permissions` 啟動 Claude Code，而本機的 hook 管不到遠端的啟動。
 - **狀態**：每輪以 `worktree ps` 讀取遠端 agent 的狀態（只讀終端機代號與狀態，不讀 agent 說了什麼），終端機關閉就視為完成；需要回應或完成時一樣發通知。「開啟工作區」以 `worktree activate` 請遠端 Orca 開啟。
 - agent 在那台主機執行，所以要在面板為那台主機按「設定 Fixly MCP」，而且那台主機要能連到 Fixly 網址。
 - 外掛結束後不會自動刪除工作區與分支，由人員審查後在 Orca 移除。

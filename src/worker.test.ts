@@ -566,7 +566,7 @@ test('learns the workspace of a card’s branch before its agent starts', async 
   await worker.request('fixly.start', { projectId: 1, cardId: 4 })
   await worker.hooks.fire('workspace.create.after', { workspaceId: 'ws-7', kind: 'worktree', path: 'E:/w/fixly-1-4', branch: 'dev/fixly-1-4' })
   await worker.hooks.fire('workspace.create.after', { workspaceId: 'ws-8', kind: 'worktree', path: 'E:/w/fixly-1-44', branch: 'dev/fixly-1-44' })
-  assert.equal(await commandAfterHook('codex --yolo', 'ws-7'), 'codex --sandbox workspace-write --ask-for-approval never ')
+  assert.equal(await commandAfterHook('codex --yolo', 'ws-7'), 'codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review ')
   assert.equal(await commandAfterHook('codex --yolo', 'ws-8'), 'codex --yolo')
 })
 
@@ -871,7 +871,7 @@ test('builds the remote command from Settings: Codex, or Orca’s defaults kept'
   worker = await mountWorker(main, { host: mock })
   await worker.request('fixly.start', { projectId: 1, cardId: 4 })
   const codex = cli.of('terminal', 'create')[0]
-  assert.ok(codex[codex.indexOf('--command') + 1].startsWith("codex --sandbox workspace-write --ask-for-approval never '請處理"))
+  assert.ok(codex[codex.indexOf('--command') + 1].startsWith("codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review '請處理"))
   await worker.deactivate()
 
   fakeFixly()
@@ -904,7 +904,7 @@ test('builds the remote command from Settings: Codex, or Orca’s defaults kept'
   const chosen = cli3.of('terminal', 'create')[0]
   assert.ok(
     chosen[chosen.indexOf('--command') + 1].startsWith(
-      "codex --sandbox workspace-write --ask-for-approval never -m 'gpt-6-luna' -c model_reasoning_effort=high '請處理"
+      "codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review -m 'gpt-6-luna' -c model_reasoning_effort=high '請處理"
     )
   )
 })

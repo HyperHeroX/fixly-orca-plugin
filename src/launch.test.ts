@@ -32,7 +32,7 @@ test('quotes a prompt as one shell word, whatever it contains', () => {
   assert.equal(remoteAgentCommand('claude', 'a', 'auto'), "claude --permission-mode auto --no-chrome -- 'a'")
   assert.equal(remoteAgentCommand('claude', 'a', 'manual'), "claude --permission-mode manual --no-chrome -- 'a'")
   assert.equal(remoteAgentCommand('claude', 'a', 'inherit'), "claude -- 'a'")
-  assert.equal(remoteAgentCommand('codex', 'a', 'auto'), "codex --sandbox workspace-write --ask-for-approval never 'a'")
+  assert.equal(remoteAgentCommand('codex', 'a', 'auto'), "codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review 'a'")
   assert.equal(remoteAgentCommand('codex', 'a', 'manual'), "codex --sandbox workspace-write --ask-for-approval on-request 'a'")
 })
 
@@ -47,14 +47,28 @@ test('sets the chosen permission mode on a launch, replacing bypass and other mo
   )
   assert.equal(
     withPermissionMode(`codex --yolo --sandbox danger-full-access ${PROMPT}`, 'codex', 'auto'),
-    `codex --sandbox workspace-write --ask-for-approval never   ${PROMPT}`
+    `codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review   ${PROMPT}`
   )
   // An unknown agent only loses its bypass flags.
   assert.equal(withPermissionMode('gemini --yolo', 'gemini', 'auto'), 'gemini ')
 })
 
+test('Codex auto replaces inherited policy overrides while retaining unrelated config and prompt text', () => {
+  const prompt = "'keep --sandbox read-only and -c approvals_reviewer=user verbatim'"
+  const result = withPermissionMode(
+    `codex -a never -s danger-full-access --sandbox=read-only --ask-for-approval=never --approve-for-me -c 'approvals_reviewer="user"' --config=approval_policy=never -c sandbox_mode=read-only -c model_reasoning_effort=high ${prompt}`,
+    'codex', 'auto')
+  assert.equal(result.replace(/ +/g, ' '), `codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review -c model_reasoning_effort=high ${prompt}`)
+  assert.equal(withPermissionMode(result, 'codex', 'auto').replace(/ +/g, ' '), result.replace(/ +/g, ' '))
+  assert.equal(withPermissionMode('codex -- --ask-for-approval never', 'codex', 'auto'),
+    'codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review -- --ask-for-approval never')
+  assert.equal(remoteAgentCommand('codex', 'task', 'inherit'), "codex 'task'")
+  assert.equal(withPermissionMode(`"C:/Tools/Codex.exe" --config 'approvals_reviewer = "user"' -- ${prompt}`, 'codex', 'auto'),
+    `"C:/Tools/Codex.exe" --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review  -- ${prompt}`)
+})
+
 test('takes the agent from the program being started', () => {
-  assert.equal(withPermissionMode('codex --yolo', 'claude', 'auto'), 'codex --sandbox workspace-write --ask-for-approval never ')
+  assert.equal(withPermissionMode('codex --yolo', 'claude', 'auto'), 'codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review ')
   assert.equal(
     withPermissionMode("'C:/Program Files/Claude/claude.exe' --dangerously-skip-permissions", 'codex', 'auto'),
     "'C:/Program Files/Claude/claude.exe' --permission-mode auto --no-chrome "
@@ -90,7 +104,7 @@ test('starts Codex with -m and model_reasoning_effort', () => {
   )
   assert.equal(
     remoteAgentCommand('codex', 'a', 'auto', { model: 'gpt-6-luna', effort: 'high' }),
-    "codex --sandbox workspace-write --ask-for-approval never -m 'gpt-6-luna' -c model_reasoning_effort=high 'a'"
+    "codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review -m 'gpt-6-luna' -c model_reasoning_effort=high 'a'"
   )
   assert.equal(
     remoteAgentCommand('claude', 'a', 'inherit', { model: 'opus', effort: 'medium' }),

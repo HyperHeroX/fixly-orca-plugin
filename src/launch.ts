@@ -43,30 +43,57 @@ const MODE_FLAGS: RegExp[] = [
 
 /**
  * `auto`: Claude Code's auto mode runs safe actions without asking and blocks
- * risky ones and prompt injection; Codex runs sandboxed to the workspace
- * without asking. `manual`: every action is confirmed.
+ * risky ones and prompt injection. Codex keeps the workspace sandbox and
+ * routes eligible requests to auto-review. "never" would deny MCP requests.
  */
 function permissionFlags(agent: string, mode: 'auto' | 'manual'): string | null {
   // --no-chrome: an agent working on a reporter's card never drives the person's signed-in browser.
   if (agent === 'claude') return `--permission-mode ${mode} --no-chrome`
   if (agent === 'codex') {
-    return mode === 'auto' ? '--sandbox workspace-write --ask-for-approval never' : '--sandbox workspace-write --ask-for-approval on-request'
+    const workspace = '--sandbox workspace-write --ask-for-approval on-request'
+    return mode === 'auto' ? workspace + ' -c approvals_reviewer=auto_review' : workspace
   }
   return null
 }
 
+// Orca can supply its own flags, including quoted -c overrides. Match whole
+// arguments so a prompt mentioning a policy is never treated as that policy.
+function codexAutoArgs(args: string): string {
+  const word = /(?:'[^']*'|"[^"]*"|[^\s'"]+)+/g
+  const tokens = [...args.matchAll(word)]
+  let output = '', cursor = 0
+  const value = (i: number) => tokens[i]?.[0].replace(/['"]/g, '') ?? ''
+  const policy = /^(?:approval_policy|approvals_reviewer|sandbox_mode)\s*=/
+  const switches = ['--approve-for-me', '--full-auto', '--yolo', '--dangerously-bypass-approvals-and-sandbox']
+  for (let i = 0; i < tokens.length; i++) {
+    const flag = value(i)
+    if (flag === '--') break
+    const start = tokens[i].index!
+    const inlineConfig = /^(?:--config=|-c=?)(.+)$/.exec(flag)
+    if (/^(?:-a|-s|--ask-for-approval|--sandbox)$/.test(flag) && /^[a-z][a-z-]*$/.test(value(i + 1))) i++
+    else if ((flag === '-c' || flag === '--config') && policy.test(value(i + 1))) i++
+    else if (!switches.includes(flag) && !/^(?:--ask-for-approval=|--sandbox=|-[as]=?)[a-z-]+$/.test(flag)
+      && !(inlineConfig && policy.test(inlineConfig[1]))) continue
+    output += args.slice(cursor, start)
+    cursor = tokens[i].index! + tokens[i][0].length
+  }
+  return output + args.slice(cursor)
+}
+
 /** A launch Orca is about to run, with bypass flags removed and the chosen mode set. */
 export function withPermissionMode(command: string, agent: string, mode: 'auto' | 'manual'): string {
+  const program = programOf(command)
+  // The program being started decides the flags; Orca's agent name is the fallback.
+  const name = program?.name === 'claude' || program?.name === 'codex' ? program.name : agent
+  const flags = permissionFlags(name, mode)
+  if (mode === 'auto' && name === 'codex' && program)
+    return program.word + ' ' + flags + codexAutoArgs(command.slice(program.word.length))
   const end = END_OF_OPTIONS.exec(command)
   const cut = end ? end.index : command.length
   let head = command.slice(0, cut)
   for (const pattern of [...BYPASS, ...MODE_FLAGS]) head = head.replace(pattern, '$1')
-  const program = /^\s*(?:'[^']*'|"[^"]*"|[^\s'"]+)/.exec(head)
-  // The program being started decides the flags; Orca's agent name is the fallback.
-  const name = program ? (program[0].trim().replace(/^['"]|['"]$/g, '').split(/[/\\]/).pop() ?? '').replace(/\.(exe|cmd)$/i, '').toLowerCase() : ''
-  const flags = permissionFlags(name === 'claude' || name === 'codex' ? name : agent, mode)
   if (!flags || !program) return head + command.slice(cut)
-  return `${head.slice(0, program[0].length)} ${flags}${head.slice(program[0].length)}${command.slice(cut)}`
+  return `${program.word} ${flags}${head.slice(program.word.length)}${command.slice(cut)}`
 }
 
 // ---- Model and reasoning effort ---------------------------------------------
