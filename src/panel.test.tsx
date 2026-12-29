@@ -173,6 +173,7 @@ test('shows a run whose card is marked 無法處理, whatever the agent is doing
   await view.select({ label: 'Fixly' }, 'runs')
   assert.ok(view.find({ text: '無法處理' }))
   assert.ok(view.find({ text: /在 Fixly 按「恢復處理」/ }))
+  assert.ok(view.find({ text: /持續負責的原帳號.*MCP 標記/ }))
   assert.equal(view.find({ text: '已完成' }), null)
   assert.deepEqual(view.errors, [])
 })
@@ -359,6 +360,10 @@ function settingsHost(start = sampleState()) {
             if (project.projectId !== projectId) return project
             const settings = { ...project.settings, choices: { ...project.settings.choices } }
             if (change.bot) settings.bot = change.bot
+            if (change.bot === null) delete settings.bot
+            if (change.batch !== undefined) settings.batch = change.batch
+            if (change.collectSeconds !== undefined) settings.collectSeconds = change.collectSeconds
+            if (change.reuseBatch !== undefined) settings.reuseBatch = change.reuseBatch
             if (change.agent) {
               settings.agent = change.agent
               delete settings.bot
@@ -453,7 +458,7 @@ test('the gear button opens the connection settings in place of the tabs, and cl
   // Only the connection and MCP: project and agent settings live in the 專案 tab.
   assert.equal(view.find({ label: '處理卡片的 agent' }), null)
   assert.equal(view.find({ label: '處理它的 Orca 專案' }), null)
-  assert.equal(view.find({ label: '最多同時處理的卡片數（Bot 與 agent）' }), null)
+  assert.equal(view.find({ label: '並行上限（Bot 與 Agent）' }), null)
 
   await view.press({ role: 'button', label: '關閉設定' })
   assert.ok(view.find({ label: 'Fixly', type: 'Tabs' }))
@@ -583,7 +588,7 @@ test('lists each Fixly project with its role, cards and own settings in the 專�
   await view.select({ label: 'Fixly' }, 'projects')
   // Shared settings at the top.
   assert.equal(view.valueOf({ label: '列出遠端 Orca（SSH 主機）上的專案' }), true)
-  assert.equal(view.valueOf({ label: '最多同時處理的卡片數（Bot 與 agent）' }), '2')
+  assert.equal(view.valueOf({ label: '並行上限（Bot 與 Agent）' }), '2')
   // One collapsible per project; the first is open.
   const first = view.find({ type: 'Collapsible', label: 'Fixly Web' }) ?? view.findAll({ type: 'Collapsible' })[0]
   assert.equal(first?.props.title, 'Fixly Web')
@@ -620,7 +625,7 @@ test('chooses a lead and distinct teammates, exposes bot permissions and returns
   ] }))
   view = await mount(panel, { host })
   await view.select({ label: 'Fixly' }, 'projects')
-  await view.select({ label: '處理卡片的 agent' }, 'team')
+  await view.select({ label: '派工方式' }, 'team')
   assert.equal(view.find({ label: 'agent 的權限' }), null)
   assert.ok(view.find({ text: /沿用各 Bot/ }))
   await view.select({ label: '主控 Bot' }, 'lead')
@@ -629,12 +634,82 @@ test('chooses a lead and distinct teammates, exposes bot permissions and returns
   assert.equal(changes[0].change.autoStart, false)
   await view.press({ role: 'button', label: '移除 Reviewer · peer' })
   assert.deepEqual(changes[3].change.bot?.members, [])
-  await view.select({ label: '處理卡片的 agent' }, 'single')
+  await view.select({ label: '派工方式' }, 'single')
   assert.ok(view.find({ label: '指定 Bot', type: 'Select' }))
   assert.ok(view.find({ text: /依角色和任務決定/ }))
+  await view.select({ label: '派工方式' }, 'individual')
   await view.select({ label: '處理卡片的 agent' }, 'codex')
   assert.ok(view.find({ label: 'agent 的權限' }))
   assert.deepEqual(view.errors, [])
+})
+
+test('batch mode validates whole seconds, remembers reuse and switches back to per-card dispatch', async () => {
+  const { host, changes } = settingsHost()
+  view = await mount(panel, { host })
+  await view.select({ label: 'Fixly' }, 'projects')
+  const mode = { label: '派工方式' }
+  const field = { label: '自動收集時間（秒）', type: 'Input' }
+  const reuse = { label: '新卡優先通知同專案的原主 Agent' }
+  assert.equal(view.valueOf(mode), 'individual')
+  await view.select(mode, 'batch')
+  assert.equal(view.find(field)?.props.value, '60')
+  assert.equal(view.valueOf(reuse), true)
+  for (const invalid of ['0','2.5','1e2','601']) {
+    await view.type(field, invalid, { replace: true, submit: true })
+    assert.equal(view.find(field)?.props.invalid, true)
+  }
+  await view.type(field, '30', { replace: true })
+  await view.press({ text: '套用秒數' })
+  await view.toggle(reuse)
+  assert.deepEqual(changes.map(row => row.change), [
+    { bot: null, batch: true }, { collectSeconds: 30 }, { reuseBatch: false }
+  ])
+  assert.equal(view.valueOf(reuse), false)
+  await view.select({ label: 'Fixly' }, 'queue')
+  assert.ok(view.find({ text: '整批交給主 Agent（1）' }))
+  await view.select({ label: 'Fixly' }, 'projects')
+  await view.select(mode, 'individual')
+  assert.equal(view.find(field), null)
+  await view.select(mode, 'batch')
+  assert.equal(view.find(field)?.props.value, '30')
+  assert.equal(view.valueOf(reuse), false)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('resuming a batch requires confirmation and excludes holds, submissions and resolved cards', async () => {
+  const current = sampleState()
+  const states = ['interrupted', 'paused', 'decision', 'review', 'resolved']
+  current.runs = states.map((batchState, i) => ({
+    projectId: 1, cardId: i + 1, key: '#' + i, title: batchState, agent: 'claude', choice: null,
+    batchState, batchId: 'B-7', state: 'done', workspaceId: 'ws-1', isolation: 'worktree',
+    startedAt: 125, ...(batchState === 'review' ? { submittedAt: 180 } : {}), returned: i === 0,
+    claimed: true, blocked: false, remote: false, url: ORIGIN + '/projects/1/bugs/' + (i + 1)
+  }))
+  current.review = [{ projectId: 1, cardId: 4, key: '#3', title: 'Review', projectName: 'Fixly Web',
+    reviewer: 'customer', listName: 'Doing', assignee: 'developer', blockedReason: null, url: ORIGIN + '/projects/1/bugs/4' }]
+  const calls: unknown[] = []
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => current,
+    'fixly.resumeBatch': input => { calls.push(input); return { ok: true, message: null, state: current } }
+  } }) })
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.select({ label: 'Fixly' }, 'runs')
+  assert.ok(view.find({ text: '中斷待核對' }))
+  assert.ok(view.find({ text: '曾退回' }))
+  assert.equal(view.findAll({ text: '續辦原批次' }).length, 1)
+  await view.press({ text: '續辦原批次' })
+  await view.press({ text: '取消' })
+  await view.press({ text: '續辦原批次' })
+  assert.deepEqual(calls, [])
+  await view.press({ text: '已確認停工，接續批次' })
+  assert.deepEqual(calls, [{ projectId: 1, cardId: 1, startedAt: 125 }])
+  await view.select({ label: 'Fixly' }, 'review')
+  assert.ok(view.find({ text: '整批規劃 B-7' }))
+  assert.ok(view.find({ text: /開始 .*送驗 / }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
 })
 
 test('queue failure stays visible when bots are unavailable and can be retried or cancelled', async () => {
@@ -656,6 +731,27 @@ test('queue failure stays visible when bots are unavailable and can be retried o
   await view.press({ role: 'button', text: '重試全部失敗卡片' })
   await view.press({ role: 'button', text: '取消排隊' })
   assert.deepEqual(actions, [{ projectId: 1 }, { projectId: 1, cardId: 4 }])
+  assert.deepEqual(view.errors, [])
+})
+
+test('uncertain batch delivery can be cancelled but never silently retried from the queue', async () => {
+  const current = sampleState()
+  const project = current.projects[0]
+  project.settings.batch = true
+  const card = project.cards[0]
+  card.queued = true
+  card.failure = { reason: '批次派送未確認，請先核對原工作區。', attempts: 1, automatic: false }
+  const calls: unknown[] = []
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => current,
+    'fixly.cancelQueued': input => { calls.push(input); return { ok: true, state: current, message: null } }
+  } }) })
+  assert.ok(view.find({ text: '派送待確認' }))
+  assert.equal(view.find({ text: '重試全部失敗卡片' }), null)
+  assert.equal(view.find({ text: '交給 agent' }), null)
+  assert.equal(view.find({ text: /整批交給主 Agent/ }), null)
+  await view.press({ text: '取消排隊' })
+  assert.deepEqual(calls, [{ projectId: project.projectId, cardId: card.id }])
   assert.deepEqual(view.errors, [])
 })
 

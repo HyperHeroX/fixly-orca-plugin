@@ -119,6 +119,14 @@ const messages: Record<string, string> = {
   '完成方式不正確。': 'Invalid completion mode.',
   '權限設定不正確。': 'Invalid permission settings.',
   '自動開工設定不正確。': 'Invalid auto-start setting.',
+  '派工方式不正確。': 'Invalid dispatch mode.',
+  '收集時間須為 1 至 600 秒的整數。': 'Enter a whole number from 1 to 600 seconds.',
+  '沿用批次設定不正確。': 'Invalid batch reuse setting.',
+  '請先核對原批次工作區與執行狀態。': 'Check the original batch workspace and its running tasks first.',
+  '原批次目前沒有可續辦的卡片。': 'No cards in the original batch are currently eligible to resume.',
+  '已送出原批次續辦指令。': 'Sent a request to resume the original batch.',
+  '批次派送未確認，請先核對原工作區。': 'Batch delivery is unconfirmed. Check the original workspace first.',
+  '續辦結果未確認，請先核對原工作區。': 'The resume request is unconfirmed. Check the original workspace first.',
   '模型名稱只能使用英文字母、數字與 . _ : / - [ ]，最多 100 個字元。': 'Use up to 100 letters, digits or . _ : / - [ ] for the model name.',
   '思考能力設定不正確。': 'Invalid reasoning effort.'
 }

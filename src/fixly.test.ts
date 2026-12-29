@@ -175,6 +175,12 @@ test('card text from reporters is flattened and bounded', () => {
     attachments: 0
   })
   assert.deepEqual(parseCards({ cards: [{ id: -1 }, { id: '4' }, null] }), [])
+  const flags = parseCards({ cards: [
+    { id: 1, work: { returned: true, scheduled: false } },
+    { id: 2, work: { scheduled: true } },
+    { id: 3, work: { scheduled: 'true', returned: 'true' } }
+  ] })
+  assert.deepEqual(flags.map(c => [c.work?.returned, c.work?.scheduled]), [[true, false], [undefined, true], [undefined, undefined]])
 })
 
 test('keeps a card key only in the shape Fixly builds it', () => {

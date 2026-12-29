@@ -32,7 +32,7 @@ import {
 } from 'orca'
 import { EFFORTS, validModel } from './launch.ts'
 import { englishMessage } from './english.ts'
-import { canAssign, isMine, type ManualCard, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
+import { canAssign, isMine, type ManualCard, DEFAULT_SERVER, validPollMinutes, DEFAULT_COLLECT_SECONDS, validCollectSeconds } from './protocol.ts'
 import type {
   AgentName,
   BoardProgress,
@@ -95,6 +95,7 @@ function projectLabel(label: string): string {
 }
 const serverDraft = atom<string | null>(null)
 const pollDraft = atom<string | null>(null)
+const collectDraft = atom<{ projectId: number; origin: string | null; seconds: string } | null>(null)
 
 function parseMinutes(input: string): number | null {
   const minutes = Number(input.trim())
@@ -367,8 +368,9 @@ function ProgressActions(card: BoardProgress) {
 
 function CardRow(current: PanelState, project: QueueProject, card: QueueCard, disabled: boolean) {
   const pending = read(busy) === `start:${project.projectId}:${card.id}`
-  const uncertain = card.dispatched && current.runs.some(run => run.projectId === project.projectId &&
-    run.cardId === card.id && run.botStatus === 'unknown')
+  const uncertain = (card.failure && !project.settings.bot && !card.failure.automatic) ||
+    (card.dispatched && current.runs.some(run => run.projectId === project.projectId &&
+      run.cardId === card.id && run.botStatus === 'unknown'))
   return (
     <Box key={`card-${project.projectId}-${card.id}`} border radius="md" padding="sm">
       <Stack gap="xs">
@@ -457,7 +459,7 @@ function QueueTab(current: PanelState) {
   return (
     <Stack gap="md">
       {mapped.some((project) => project.settings.autoStart) ? (
-        <Text muted size="sm">{t(`開啟自動交給 agent 的專案，新卡片會自動開始，最多同時 ${current.maxAgents} 個；其餘排隊等候。`, `With auto-start on, agents start work as cards arrive. Up to ${current.maxAgents} agents can run at once. Other cards wait in the queue.`)}</Text>
+        <Text muted size="sm">{t(`自動開工依各專案的派工方式執行，共用 ${current.maxAgents} 個名額。其餘排隊等候。`, `Auto-start follows each project’s dispatch mode. All projects share ${current.maxAgents} slots. Extra work waits in the queue.`)}</Text>
       ) : null}
       {shown.note ? <Text muted size="sm">{shown.note}</Text> : null}
       {unmapped > 0 ? (
@@ -477,7 +479,7 @@ function QueueTab(current: PanelState) {
             <Text muted size="sm">{t('沒有開啟的卡片。', 'No open cards.')}</Text>
           ) : (
             <Stack gap="sm">
-            {project.cards.some(card => card.failure) ? <Row>
+            {project.settings.bot && project.cards.some(card => card.failure) ? <Row>
               <Button size="sm" variant="outline" disabled={disabled || !project.orcaProjectKey}
                 onPress={() => { void act('retryFailed', () => plugin.request('fixly.retryFailed', { projectId: project.projectId }, { timeoutMs: 120_000 })) }}>
                 {t('重試全部失敗卡片', 'Retry all failed cards')}
@@ -491,7 +493,9 @@ function QueueTab(current: PanelState) {
                 disabled={disabled || !project.orcaProjectKey || project.orcaProjectMissing || Boolean(botProblem(project, current))}
                 onPress={() => startAll(project.projectId)}
               >
-                {t(`全部交給 ${project.settings.bot ? 'Bot' : 'agent'}（${project.cards.filter(canAssign).length}）`, `Assign all (${project.cards.filter(canAssign).length})`)}
+                {project.settings.batch && !project.settings.bot
+                  ? t(`整批交給主 Agent（${project.cards.filter(canAssign).length}）`, `Plan batch (${project.cards.filter(canAssign).length})`)
+                  : t(`全部交給 ${project.settings.bot ? 'Bot' : 'agent'}（${project.cards.filter(canAssign).length}）`, `Assign all (${project.cards.filter(canAssign).length})`)}
               </Button>
             </Row> : null}
             <Stack gap="sm">
@@ -516,22 +520,31 @@ function Blocker(reason: string) {
   )
 }
 
-function WorkInfo(work: BoardProgress['work']) {
-  if (!work) return null
+function workLabel(state: string, returned?: boolean): string {
   const labels: Record<string, string> = {
-    missing: t('缺下一步', 'No plan'), recheck: t('重查阻礙', 'Recheck blocker'),
+    missing: returned ? t('退回待修改', 'Returned for changes') : t('缺下一步', 'No plan'), recheck: t('重查阻礙', 'Recheck blocker'),
     verify: t('核對續辦狀態', 'Verify handoff'), overdue: t('回報逾時', 'Overdue'),
     stalled: t('逾 24 小時未回報', 'Stalled'), team_followup: t('待團隊續辦', 'Team follow-up'),
     decision: t('待決策', 'Decision needed'), paused: t('明確暫停', 'Paused'),
     working: t('執行中', 'Working'), due: t('續辦時間已到', 'Follow-up due'),
-    sending: t('續辦派送中', 'Dispatching'), deletion: t('待同意刪除', 'Pending deletion')
+    sending: t('續辦派送中', 'Dispatching'), deletion: t('待同意刪除', 'Pending deletion'),
+    interrupted: t('中斷待核對', 'Interrupted · verify first'), resolved: t('已結案', 'Resolved'),
+    unassigned: t('尚未認領', 'Unclaimed'), review: t('待驗收', 'Awaiting review'),
+    assigned: t('已指派', 'Assigned'), blocked: t('無法處理', 'Blocked')
   }
+  return Object.hasOwn(labels, state) ? labels[state] : ''
+}
+
+function WorkInfo(work: BoardProgress['work']) {
+  if (!work) return null
   const eta = Date.parse(work.eta)
   return <Stack gap="xs">
-    <Text size="sm">{[Object.hasOwn(labels, work.state) ? labels[work.state] : '', work.urgency, work.expected].filter(Boolean).join(' · ')}</Text>
+    <Text size="sm">{[workLabel(work.state, work.returned), work.urgency, work.expected].filter(Boolean).join(' · ')}</Text>
     {work.step ? <Text size="sm">{t('下一步 ', 'Next ') + work.step}</Text> : null}
     {work.evidence ? <Text muted size="xs">{work.evidence}</Text> : null}
     {Number.isFinite(eta) ? <Text muted size="xs">{t('約定回報 ', 'Checkpoint ') + new Date(eta).toLocaleString()}</Text> : null}
+    {work.mode === 'team_followup' && typeof work.scheduled === 'boolean'
+      ? <Text muted size="xs">{work.scheduled ? t('已排程提醒', 'Reminder scheduled') : t('無待送提醒，請核對續辦狀態', 'No pending reminder, verify follow-up')}</Text> : null}
   </Stack>
 }
 
@@ -564,6 +577,43 @@ function BoardRow(card: BoardProgress) {
   )
 }
 
+function DispatchInfo(run: RunView) {
+  const time = (at: number) => new Date(at).toLocaleString(read(language) === 'en' ? 'en' : 'zh-TW')
+  const origin = run.botStatus ? 'Bot' : run.batchId ? t('整批規劃', 'Batch') + ' ' + run.batchId : t('單張任務', 'Single task')
+  return <Stack gap="xs">
+    <Row gap="xs" align="center" wrap>
+      <Badge>{origin}</Badge>
+      {run.returned ? <Badge tone="warning">{t('曾退回', 'Previously returned')}</Badge> : null}
+    </Row>
+    <Text muted size="xs">{[
+      t('開始 ', 'Started ') + time(run.startedAt),
+      run.submittedAt ? t('送驗 ', 'Submitted ') + time(run.submittedAt) : null,
+      run.finishedAt ? t('結束 ', 'Ended ') + time(run.finishedAt) : null
+    ].filter(Boolean).join(' · ')}</Text>
+  </Stack>
+}
+
+function BatchActions(run: RunView, board?: BoardProgress) {
+  const locked = ['paused', 'decision', 'review', 'resolved', 'blocked', 'deletion']
+  if (!run.batchId || !run.workspaceId || run.botStatus || run.blocked || board?.blockedReason ||
+      locked.includes(run.batchState ?? '') || locked.includes(board?.work?.state ?? '') ||
+      locked.includes(board?.work?.mode ?? '')) return null
+  const action = 'resume:' + run.url + ':' + run.startedAt
+  if (read(confirmAction) !== action) return <Button size="sm" variant="outline" disabled={Boolean(read(busy))}
+    onPress={() => set(confirmAction, action)}>{t('續辦原批次', 'Resume batch')}</Button>
+  return <Callout tone="warning" title={t('原批次的作業都已停止了嗎？', 'Has all work in this batch stopped?')}>
+    <Text size="xs">{t('請先開啟工作區核對原任務與交付。確認後會重新查卡，在原工作區接續可處理的卡片，略過暫停、待決策及已送驗的卡片。', 'Open the workspace to check previous work and handoffs first. The agent will recheck cards and resume eligible work there, skipping paused cards, decisions and submissions.')}</Text>
+    <Row gap="xs" wrap>
+      <Button size="sm" variant="ghost" onPress={() => set(confirmAction, null)}>{t('取消', 'Cancel')}</Button>
+      <Button size="sm" disabled={Boolean(read(busy))} onPress={() => {
+        set(confirmAction, null)
+        void act(action, () => plugin.request('fixly.resumeBatch',
+          { projectId: run.projectId, cardId: run.cardId, startedAt: run.startedAt }, { timeoutMs: 120_000 }))
+      }}>{t('已確認停工，接續批次', 'Confirm stopped and resume')}</Button>
+    </Row>
+  </Callout>
+}
+
 function RunRow(run: RunView, board?: BoardProgress) {
   // Running but not yet claimed in Fixly: the board still shows the card where it was.
   const interrupt = 'interrupt:' + run.url + ':' + run.startedAt
@@ -573,8 +623,10 @@ function RunRow(run: RunView, board?: BoardProgress) {
     claimed: t('卡片已認領', 'Card claimed'), reported: t('已回報，待驗收', 'Reported · awaiting review'),
     stopped: t('處理已中止', 'Stopped'), unknown: t('派送待確認', 'Check delivery'), closed: t('已結案', 'Closed')
   }
+  const batchLabel = run.batchId && run.batchState ? workLabel(run.batchState, run.returned) : ''
   const label = (board ? board.blockedReason : run.blocked)
     ? { text: t('無法處理', 'Blocked'), tone: 'danger' as const }
+    : batchLabel ? { text: batchLabel, tone: run.batchState === 'resolved' ? 'success' as const : run.batchState === 'interrupted' ? 'warning' as const : 'accent' as const }
     : run.botStatus ? { text: botLabels[run.botStatus], tone: run.botStatus === 'stopped' || run.botStatus === 'unknown' ? 'warning' as const : runLabels()[run.state].tone }
     : unclaimed && run.state === 'working'
       ? { text: t('等待認領', 'Awaiting claim'), tone: 'neutral' as const }
@@ -585,24 +637,24 @@ function RunRow(run: RunView, board?: BoardProgress) {
         <Text weight="medium">{run.title || t(`卡片 ${cardNumber(run.key, run.cardId)}`, `Card ${cardNumber(run.key, run.cardId)}`)}</Text>
         <Row gap="xs" wrap align="center">
           <Badge tone={label.tone}>{label.text}</Badge>
-          {board && !board.blockedReason && run.state === 'done' ? <Badge tone="accent">{t('看板處理中', 'In progress on Fixly')}</Badge> : null}
+          {board && !board.blockedReason && run.state === 'done' && !batchLabel ? <Badge tone="accent">{t('看板處理中', 'In progress on Fixly')}</Badge> : null}
           {run.remote ? <Badge>{t('遠端', 'Remote')}</Badge> : null}
           {run.isolation === 'folder' ? <Badge>{t('資料夾', 'Folder')}</Badge> : null}
           <Text muted size="xs">{`${cardNumber(run.key, run.cardId)} · ${run.agent}${run.choice ? ` · ${run.choice}` : ''}`}</Text>
-          <RelativeTime at={run.startedAt} muted />
         </Row>
+        {DispatchInfo(run)}
         {board ? BoardInfo(board) : null}
         {board ? ProgressActions(board) : null}
         {run.hasChat ? <Button size="sm" onPress={() => void act('chat', () => plugin.request('fixly.chat', { projectId: run.projectId, cardId: run.cardId }, { timeoutMs: 50_000 }))}>
           {run.state === 'waiting' ? t('開啟 Bot 對話並回覆', 'Open bot chat to reply') : t('開啟 Bot 對話', 'Open bot chat')}
         </Button> : null}
         {run.blocked && !board ? (
-          <Text muted size="xs">{t('agent 已在卡片說明原因並標記「無法處理」。發布者或管理員補充資訊或做出決定後，在 Fixly 按「恢復處理」，再開啟工作區請 agent 繼續。', 'The agent explained the blocker on the card. After the reporter or admin responds, resume the card in Fixly and ask the agent to continue in its workspace.')}</Text>
+          <Text muted size="xs">{t('請核對阻礙及最新證據。持續負責的原帳號可依權限恢復自己的 MCP 標記，其他標記請有權者在 Fixly 按「恢復處理」。恢復後仍需確認誰會接續。', 'Check the blocker and evidence. The original assignee may resume their own eligible MCP block. Other marks require an authorized person in Fixly. Verify who will continue.')}</Text>
         ) : null}
         {run.botStatus && unclaimed ? (
           <Text muted size="xs">{t('請查看 Bot 對話與 Fixly MCP 權限。確認 Bot 已停止後，才可標記中斷並重新派送。', 'Check the bot chat and Fixly MCP access. Confirm the bot stopped before marking it interrupted and retrying.')}</Text>
         ) : null}
-        {!run.botStatus && unclaimed && run.state !== 'starting' ? (
+        {!run.botStatus && !run.batchId && unclaimed && run.state !== 'starting' ? (
           <Text muted size="xs">{t('agent 還沒在 Fixly 認領這張卡片，看板上的卡片也還沒移到「處理中」。一直沒有變化時，請開啟工作區查看：agent 可能在等你允許使用 Fixly 的工具，或還沒設定 Fixly 的 MCP。', 'The agent has not claimed the card or moved it to In progress yet. Open the workspace to check whether it needs tool approval or Fixly MCP setup.')}</Text>
         ) : null}
         <Row gap="xs" wrap>
@@ -614,13 +666,14 @@ function RunRow(run: RunView, board?: BoardProgress) {
           {!board?.blockedReason ? <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(run.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button> : null}
           {run.botStatus && run.state !== 'done' ? run.botStatus !== 'pending' ? (
             <Button size="sm" variant="ghost" onPress={() => set(confirmAction, interrupt)}>{t('標記已中斷', 'Mark interrupted')}</Button>
-          ) : null : <Button
+          ) : null : run.batchId && run.batchState !== 'resolved' ? null : <Button
             size="sm"
             variant="ghost"
             icon="close"
             onPress={() => void act('forget', () => plugin.request('fixly.forgetRun', { projectId: run.projectId, cardId: run.cardId }))}
           >{t('移除紀錄', 'Remove from history')}</Button>}
         </Row>
+        {BatchActions(run, board)}
         {read(confirmAction) === interrupt && run.state !== 'done' ? <Callout tone="warning" title={t('Bot 已經停止了嗎？', 'Has the bot stopped?')}>
           <Text size="xs">{t('這只會結束外掛追蹤，不會停止 Bot。請先確認原對話已停止，避免重複處理。', 'This ends tracking only. Check the original bot chat has stopped to prevent duplicate work.')}</Text>
           <Row gap="xs" wrap>
@@ -645,19 +698,23 @@ function shownWork(current: PanelState, ids: Set<number> | null) {
     runs.delete(key(card))
     return { card, run }
   })
-  const review = (current.review ?? []).filter(card => !ids || ids.has(card.projectId))
-  for (const card of review) runs.delete(key(card))
+  const review = (current.review ?? []).filter(card => !ids || ids.has(card.projectId)).map(card => {
+    const run = runs.get(key(card))
+    runs.delete(key(card))
+    return { card, run }
+  })
   // Local dispatches do not move a card. Keep their workspace actions outside the board count.
   return { board, review, history: [...runs.values()] }
 }
 
-function ReviewTab(cards: BoardProgress[]) {
+function ReviewTab(cards: ReturnType<typeof shownWork>['review']) {
   if (!cards.length) return <EmptyState icon="agent" title={t('目前沒有等待驗收的卡片', 'No cards awaiting acceptance')} />
   return <Stack gap="sm">
-    {cards.map(card => <Box key={`review-${card.projectId}-${card.cardId}`} border radius="md" padding="sm">
+    {cards.map(({ card, run }) => <Box key={`review-${card.projectId}-${card.cardId}`} border radius="md" padding="sm">
       <Stack gap="xs">
         <Text weight="medium">{[cardNumber(card.key, card.cardId), card.title].filter(Boolean).join(' · ')}</Text>
         <Text muted size="xs">{card.projectName}</Text>
+        {run ? DispatchInfo(run) : null}
         <Text size="sm">{t('開卡人', 'Card creator')} · {card.reviewer}</Text>
         <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(card.url)}>{t('在 Fixly 查看驗收留言', 'View submission in Fixly')}</Button>
       </Stack>
@@ -859,6 +916,7 @@ function projectSummary(project: QueueProject, current: PanelState): string {
     project.orcaProjectKey ? t(`開啟 ${project.cards.length} 張`, `${project.cards.length} open`) : t('不處理', 'Skip this project'),
     project.orcaProjectKey ? projectLabel(project.orcaProjectLabel ?? project.orcaProjectKey) : null,
     project.settings.bot ? (current.bots.find(b => b.id === project.settings.bot?.lead)?.name ?? 'Bot') : project.orcaProjectKey ? agent : null,
+    project.orcaProjectKey && project.settings.batch && !project.settings.bot ? t('整批規劃', 'Batch planning') : null,
     project.orcaProjectKey && project.settings.autoStart ? t('自動開工', 'Auto-start') : null
   ]
   return parts.filter((part): part is string => Boolean(part)).join(' · ')
@@ -920,6 +978,36 @@ function BotSettings(current: PanelState, project: QueueProject, working: boolea
   )
 }
 
+function BatchSettings(current: PanelState, project: QueueProject, working: boolean) {
+  const { projectId, settings } = project
+  const draft = read(collectDraft)
+  const stored = settings.collectSeconds ?? DEFAULT_COLLECT_SECONDS
+  const input = draft?.projectId === projectId && draft.origin === current.server ? draft.seconds : String(stored)
+  const label = t('自動收集時間（秒）', 'Collection window (seconds)')
+  const parse = (value: string) => /^\d+$/.test(value.trim()) && validCollectSeconds(Number(value)) ? Number(value) : null
+  const seconds = parse(input)
+  const save = (value: string) => {
+    const collectSeconds = parse(value)
+    if (collectSeconds === null || collectSeconds === stored) return
+    void act(`project:${projectId}`, () => plugin.request('fixly.projectSettings', { projectId, change: { collectSeconds } }))
+      .then(ok => { if (ok) set(collectDraft, null) })
+  }
+  return <Stack gap="sm">
+    <Text size="sm" muted>{t('同一專案的新卡先交由一位主 Agent 檢視，再依相依關係與剩餘名額分工。手動整批交辦會略過等待，也可單獨交辦一張卡。', 'One lead agent reviews new cards in this project and plans work around dependencies and available slots. Assign a batch to skip the wait, or start a single card separately.')}</Text>
+    <Field label={label} error={seconds === null ? t('請輸入 1 至 600 的整數。', 'Enter a whole number from 1 to 600.') : undefined}>
+      <Row gap="xs">
+        <Input label={label} labelHidden value={input} invalid={seconds === null} disabled={working}
+          onChange={value => set(collectDraft, { projectId, origin: current.server, seconds: value })} onSubmit={save} />
+        <Button disabled={working || seconds === null || seconds === stored}
+          onPress={() => save(input)}>{t('套用秒數', 'Apply window')}</Button>
+      </Row>
+    </Field>
+    <Switch label={t('新卡優先通知同專案的原主 Agent', 'Prefer the active lead for new cards in this project')}
+      checked={settings.reuseBatch !== false} disabled={working}
+      onChange={reuseBatch => changeProject(projectId, { reuseBatch })} />
+  </Stack>
+}
+
 function ProjectSettingsView(current: PanelState, project: QueueProject, working: boolean) {
   const settings = project.settings
   return (
@@ -937,21 +1025,30 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
         </Callout>
       ) : null}
       <Select
-        label={t('處理卡片的 agent', 'Agent for these cards')}
-        value={settings.bot?.mode ?? settings.agent}
+        label={t('派工方式', 'Dispatch mode')}
+        value={settings.bot?.mode ?? (settings.batch ? 'batch' : 'individual')}
         options={[
-          { value: 'claude', label: 'Claude Code' },
-          { value: 'codex', label: 'Codex' },
+          { value: 'batch', label: t('由主 Agent 整批規劃', 'Plan batches with a lead agent') },
+          { value: 'individual', label: t('逐張建立獨立任務', 'Start one task per card') },
           { value: 'single', label: t('指定 Bot', 'Assigned bot') },
           { value: 'team', label: t('主控 Bot 群組協作', 'Bot team with a lead') }
         ]}
         disabled={working}
         onChange={(value) => {
+          set(collectDraft, null)
           if (value === 'team' || value === 'single') {
             changeProject(project.projectId, { bot: { mode: value, lead: settings.bot?.lead ?? '', members: [] }, autoStart: false })
-          } else changeProject(project.projectId, { agent: value === 'codex' ? 'codex' : 'claude' })
+          } else changeProject(project.projectId, { bot: null, batch: value === 'batch' })
         }}
       />
+      {!settings.bot && settings.batch ? BatchSettings(current, project, working) : null}
+      {!settings.bot ? <Select
+        label={t('處理卡片的 agent', 'Agent for these cards')}
+        value={settings.agent}
+        options={[{ value: 'claude', label: 'Claude Code' }, { value: 'codex', label: 'Codex' }]}
+        disabled={working}
+        onChange={value => changeProject(project.projectId, { agent: value === 'codex' ? 'codex' : 'claude' })}
+      /> : null}
       {settings.bot ? BotSettings(current, project, working) : ModelSettings(current, project, working)}
       <Select
         label={t('agent 完成後', 'When the agent finishes')}
@@ -1019,13 +1116,13 @@ function ProjectsTab(current: PanelState) {
       />
       <Text muted size="sm">{t('在 Orca 加入到 SSH 主機的專案存在該主機的遠端 Orca，外掛透過 Orca CLI 列出，標示為「遠端 Orca」。', 'Projects on SSH hosts belong to the remote Orca installation. The plugin lists them via the Orca CLI and labels them Remote Orca.')}</Text>
       <Select
-        label={t('最多同時處理的卡片數（Bot 與 agent）', 'Concurrent cards (bots and agents)')}
+        label={t('並行上限（Bot 與 Agent）', 'Concurrent slots (bots and agents)')}
         value={String(current.maxAgents)}
         options={[1, 2, 3, 4, 5, 6, 7, 8].map((count) => ({ value: String(count), label: String(count) }))}
         disabled={working}
         onChange={(value) => void settings.set('maxAgents', Number(value))}
       />
-      <Text muted size="sm">{t('所有專案合計，每組 Bot 協作占一個卡片名額。超過上限的卡片會排隊。', 'One slot per card across all projects, including a whole bot team. Extra cards wait in the queue.')}</Text>
+      <Text muted size="sm">{t('所有專案共用名額。整批規劃時，主 Agent 會把自己算入可用人數。每組 Bot 協作占一個名額，共用資料夾一次限一人寫入。', 'All projects share the limit. The batch lead counts toward the available slots. A bot team uses one slot. Only one writer may use a shared folder at a time.')}</Text>
 
       <Heading level={3}>{t('Fixly 專案', 'Fixly projects')}</Heading>
       {current.projects.length === 0 ? (

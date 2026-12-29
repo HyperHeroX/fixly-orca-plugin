@@ -304,6 +304,8 @@ export function parseCards(value: unknown): CardSummary[] {
     const work = isRecord(item.work) ? item.work : null
     cards.push({
       ...(work ? { work: {
+        ...(typeof work.scheduled === 'boolean' ? { scheduled: work.scheduled } : {}),
+        ...(work.returned === true ? { returned: true } : {}),
         mode: plainText(work.mode, 32), state: plainText(work.state, 32), step: plainText(work.next_step, 240),
         evidence: plainText(work.evidence, 200), eta: plainText(work.eta, 48),
         urgency: plainText(work.urgency, 10), expected: plainText(work.expected_on, 10)

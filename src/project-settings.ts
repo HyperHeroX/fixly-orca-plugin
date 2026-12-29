@@ -4,15 +4,18 @@
 // project id; anything read back is checked again before use.
 import { validEffort, validModel, type AgentChoice, type PermissionMode } from './launch.ts'
 import type { Finish } from './prompt.ts'
-import type { AgentName, BotRoute, ProjectSettings, ProjectSettingsChange } from './protocol.ts'
+import { DEFAULT_COLLECT_SECONDS, validCollectSeconds, type AgentName, type BotRoute, type ProjectSettings, type ProjectSettingsChange } from './protocol.ts'
 
-/** What a project starts with when nothing was chosen for it: the same as the plugin's defaults before 0.7.0. */
+/** New projects group cards unless the owner chooses another dispatch route. */
 export function defaultProjectSettings(): ProjectSettings {
   return {
     agent: 'claude',
     choices: { claude: { model: '', effort: '' }, codex: { model: '', effort: '' } },
     finish: 'comment',
     permissions: 'auto',
+    batch: true,
+    collectSeconds: DEFAULT_COLLECT_SECONDS,
+    reuseBatch: true,
     autoStart: true
   }
 }
@@ -71,6 +74,9 @@ export function readSettings(value: unknown): ProjectSettings {
   return {
     // A damaged route must never fall back to launching a different agent.
     ...(value.bot !== undefined ? { bot: botRoute(value.bot) ?? { mode: 'single' as const, lead: '', members: [] } } : {}),
+    batch: value.batch === true,
+    collectSeconds: validCollectSeconds(value.collectSeconds) ? value.collectSeconds : DEFAULT_COLLECT_SECONDS,
+    reuseBatch: typeof value.reuseBatch === 'boolean' ? value.reuseBatch : true,
     agent: agentName(value.agent) ?? base.agent,
     choices: { claude: readChoice(choices.claude), codex: readChoice(choices.codex) },
     finish: finishMode(value.finish) ?? base.finish,
@@ -95,6 +101,18 @@ export function readAllSettings(value: unknown): Record<string, ProjectSettings>
 export function applyChange(settings: ProjectSettings, change: unknown): { ok: true; settings: ProjectSettings } | { ok: false; reason: string } {
   if (!isRecord(change)) return { ok: false, reason: '設定格式不正確。' }
   const next = copySettings(settings)
+  if (change.batch !== undefined) {
+    if (typeof change.batch !== 'boolean') return { ok: false, reason: '派工方式不正確。' }
+    next.batch = change.batch
+  }
+  if (change.collectSeconds !== undefined) {
+    if (!validCollectSeconds(change.collectSeconds)) return { ok: false, reason: '收集時間須為 1 至 600 秒的整數。' }
+    next.collectSeconds = change.collectSeconds
+  }
+  if (change.reuseBatch !== undefined) {
+    if (typeof change.reuseBatch !== 'boolean') return { ok: false, reason: '沿用批次設定不正確。' }
+    next.reuseBatch = change.reuseBatch
+  }
   if (change.bot === null) delete next.bot
   else if (change.bot !== undefined) {
     const route = botRoute(change.bot)
@@ -104,7 +122,7 @@ export function applyChange(settings: ProjectSettings, change: unknown): { ok: t
   if (change.agent !== undefined) {
     const agent = agentName(change.agent)
     if (!agent) return { ok: false, reason: '不支援這個 agent。' }
-    delete next.bot
+    if (!change.bot) delete next.bot
     next.agent = agent
   }
   if (change.finish !== undefined) {

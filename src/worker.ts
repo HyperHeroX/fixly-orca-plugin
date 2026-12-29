@@ -16,6 +16,7 @@
 //   the person chose to keep Orca's own agent arguments.
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
+import { batchPrompt } from './prompt.ts'
 import { botBrief, gitBotTarget, remoteBotTarget, handOff, findBotChat, listBots, openBotChat, priorBotWork, type BotTarget } from './bots.ts'
 import { canAssign, isMine, type ManualCard, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
 import {
@@ -169,6 +170,14 @@ function choiceLabel(choice: AgentChoice): string {
 }
 
 type Run = {
+  batchId?: string
+  batchLogin?: string
+  anchor?: number
+  capacity?: number
+  batchState?: string
+  returned?: boolean
+  submittedAt?: number
+  finishedAt?: number
   // Derived only from the current board. A parked bot retains its chat and workspace.
   parked?: boolean
   botStatus?: RunView['botStatus']
@@ -223,6 +232,7 @@ type Launch = {
 
 /** A card waiting for a free agent slot. */
 type Queued = {
+  collectUntil?: number
   projectId: number
   cardId: number
   failure?: { reason: string; attempts: number; automatic: boolean }
@@ -280,6 +290,7 @@ class FixlyWorker {
   private hostChecks = new Map<string, { status: HostView['status']; detail: string | null }>()
   private clearingCredentials = false
   private queue: Queued[] = []
+  private batchTimer: ReturnType<typeof setTimeout> | null = null
   private queueWrites = Promise.resolve()
   private attempted = new Set<Queued>()
   private draining: Promise<void> | null = null
@@ -347,6 +358,7 @@ class FixlyWorker {
       handle('fixly.chat', async ({ projectId, cardId }) => this.openChat(projectId, cardId)),
       handle('fixly.interrupt', async ({ projectId, cardId, startedAt }) => this.interrupt(projectId, cardId, startedAt)),
       handle('fixly.startAll', async ({ projectId }) => this.startAll(projectId)),
+      handle('fixly.resumeBatch', async ({ projectId, cardId, startedAt }) => this.resumeBatch(projectId, cardId, startedAt)),
       handle('fixly.retryFailed', async ({ projectId }) => this.retryFailed(projectId)),
       handle('fixly.cancelQueued', async ({ projectId, cardId }) => {
         await this.settle()
@@ -388,6 +400,7 @@ class FixlyWorker {
   async stop(): Promise<void> {
     this.stopped = true
     this.abort.abort()
+    if (this.batchTimer) clearTimeout(this.batchTimer)
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
     for (const disposable of this.disposables) disposable.dispose()
@@ -547,6 +560,8 @@ class FixlyWorker {
       if (seen.has(key)) return []
       seen.add(key)
       const queued: Queued = { projectId, cardId }
+      if (typeof item.collectUntil === 'number' && Number.isFinite(item.collectUntil))
+        queued.collectUntil = Math.min(item.collectUntil, Date.now() + 600_000)
       const p = item.prepared
       if (isRecord(p) && typeof p.id === 'string' && typeof p.path === 'string' && typeof p.branch === 'string' &&
           typeof p.selector === 'string' && typeof p.repo === 'string' && typeof p.host === 'string') {
@@ -586,6 +601,15 @@ class FixlyWorker {
       const cardId = positiveId(entry.cardId)
       if (projectId === null || cardId === null || typeof entry.workspaceId !== 'string') continue
       runs[runKey(projectId, cardId)] = {
+        ...(typeof entry.batchId === 'string' && /^[a-f0-9-]{36}$/.test(entry.batchId) && positiveId(entry.anchor) ? {
+          batchId: entry.batchId, anchor: Number(entry.anchor),
+          ...(typeof entry.batchLogin === 'string' ? { batchLogin: entry.batchLogin } : {}),
+          capacity: Math.min(8, positiveId(entry.capacity) ?? 1),
+          ...(typeof entry.batchState === 'string' ? { batchState: plainText(entry.batchState, 48) } : {})
+        } : {}),
+        ...(entry.returned === true ? { returned: true } : {}),
+        ...(typeof entry.submittedAt === 'number' ? { submittedAt: entry.submittedAt } : {}),
+        ...(typeof entry.finishedAt === 'number' ? { finishedAt: entry.finishedAt } : {}),
         projectId,
         cardId,
         ...(cardKey(entry.key) ? { key: cardKey(entry.key) as string } : {}),
@@ -783,7 +807,7 @@ class FixlyWorker {
     const host = hostOf(target.hostId)
     const environment = run.remote?.environmentId ?? 'local'
     if (host !== (run.remote ? RUNTIME + environment : 'local') || (run.remote && !this.config.remoteProjects)) return
-    if (Object.values(this.runs).some(other => other !== run && other.workspaceId === run.workspaceId &&
+    if (Object.values(this.runs).some(other => other !== run && (!run.batchId || other.batchId !== run.batchId) && other.workspaceId === run.workspaceId &&
       other.remote?.environmentId === run.remote?.environmentId && other.state !== 'done')) return
     const route = this.settingsFor(projectId).bot
     const original = run.chat
@@ -804,7 +828,7 @@ class FixlyWorker {
       const result = await cli(['worktree', 'show', '--environment', environment, '--worktree', workspaceSelector(run.workspaceId)], 20_000)
       const row = isRecord(result) && isRecord(result.worktree) ? result.worktree : null
       const address = row && isRecord(row.address) ? row.address : null
-      const oldBranch = workspaceName(projectId, cardId)
+      const oldBranch = workspaceName(projectId, run.anchor ?? cardId)
       const branch = typeof row?.branch === 'string' ? row.branch.split('/').pop() : null
       const suffix = original?.subject.split(' · ')[1]
       if (!row || row.repoId !== target.orcaProjectId || row.id !== run.workspaceId || row.isArchived ||
@@ -859,7 +883,7 @@ class FixlyWorker {
       }
       delivered = true
       run.state = 'working'
-      run.startedAt = Date.now()
+      if (!run.batchId) run.startedAt = Date.now()
       await this.saveRuns()
       void this.notify(approval.followup ? 'Fixly：已送回原 Bot 定時續辦' : approval.marker ? 'Fixly：已將退回通知送至原 Bot 對話' : 'Fixly：已將核准內容送至原對話', cardName(run))
     } catch {
@@ -910,6 +934,28 @@ class FixlyWorker {
       this.queue = waiting
       await this.saveQueue()
     }
+    let finished = false
+    // A task can finish without submitting any cards. Only board evidence is
+    // authoritative for review. Preserve the first submission across returns.
+    for (const [project, board] of next) {
+      for (const c of [...board.open, ...board.progress]) {
+        const run = this.runs[runKey(project, c.id)]
+        if (!run) continue
+        if (c.work?.returned && !run.returned) {
+          run.returned = true
+          finished = true
+        }
+        if (!run.batchId) continue
+        const held = c.blockedReason || [c.work?.mode, c.work?.state].some(s => s && ['decision','paused','deletion','blocked'].includes(s))
+        const state = c.blockedReason ? 'blocked' : held ?
+          [c.work?.state, c.work?.mode].find(s => s && ['decision','paused','deletion','blocked'].includes(s)) :
+          run.state === 'done' ? 'interrupted' : c.work?.state ?? (c.assignee ? 'working' : 'unassigned')
+        if (run.batchState !== state) {
+          run.batchState = state
+          finished = true
+        }
+      }
+    }
     // Waiting for a decision or a scheduled checkpoint must not starve other work.
     for (const [project, board] of next) for (const card of [...board.progress, ...board.open]) {
       const run = this.runs[runKey(project, card.id)]
@@ -924,10 +970,11 @@ class FixlyWorker {
       }
     }
     // Reconcile after a restart as well as on events. Review never consumes a work slot.
-    let finished = false
     for (const [project, board] of next) for (const card of board.review) {
       const run = this.runs[runKey(project, card.id)]
-      if (!run || (run.state === 'done' && !run.blocked && (!run.botStatus || run.botStatus === 'reported'))) continue
+      if (!run || (run.state === 'done' && run.submittedAt && (!run.batchId || run.batchState === 'review') && !run.blocked && (!run.botStatus || run.botStatus === 'reported'))) continue
+      run.submittedAt ??= Date.now()
+      if (run.batchId) run.batchState = 'review'
       // A real submission on the board is authoritative, including manual
       // review that cleared the assignee's block. Never scan comments for tokens.
       delete run.blocked
@@ -956,7 +1003,9 @@ class FixlyWorker {
     }
     for (const [id, board] of boards) {
       const alerts = [...board.progress, ...board.open].filter(card => card.work &&
-        ['missing', 'overdue', 'stalled', 'verify', 'recheck', 'due'].includes(card.work.state))
+        (['missing', 'overdue', 'stalled', 'verify', 'recheck', 'due'].includes(card.work.state)
+          || (card.work.state === 'team_followup' && card.work.scheduled === false)))
+        .sort((a, b) => Number(!!b.work?.returned) - Number(!!a.work?.returned))
       const mapping = this.mapping[String(id)]
       if (!alerts.length || !mapping || this.stopped || this.clearingCredentials || connection.token !== this.token) continue
       const key = String(id)
@@ -1001,7 +1050,12 @@ class FixlyWorker {
       if (event.kind === 'card_created' && !firstPoll && event.cardId !== null) {
         const project = this.projects.find((item) => item.id === event.projectId)?.name ?? `專案 ${event.projectId}`
         void this.notify(`Fixly 新卡片：${project}`, [event.cardKey, event.cardTitle].filter(Boolean).join(' ') || cardName(event))
-        if (this.settingsFor(event.projectId).autoStart) this.enqueue([{ projectId: event.projectId, cardId: event.cardId }])
+        const settings = this.settingsFor(event.projectId)
+        if (settings.autoStart) {
+          const deadline = this.queue.find(item => item.projectId === event.projectId && item.collectUntil !== undefined)?.collectUntil
+          this.enqueue([{ projectId: event.projectId, cardId: event.cardId,
+            ...(settings.batch && !settings.bot ? { collectUntil: deadline ?? Date.now() + (settings.collectSeconds ?? 60) * 1000 } : {}) }])
+        }
       }
     }
     return changed
@@ -1014,8 +1068,10 @@ class FixlyWorker {
     if (!run) return
     if (!run.key && event.cardKey) run.key = event.cardKey
     const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
-    if (run.botStatus && event.kind === 'card_resolved') {
-      run.botStatus = 'closed'
+    if (event.kind === 'card_resolved') {
+      if (run.botStatus) run.botStatus = 'closed'
+      if (run.batchId) run.batchState = 'resolved'
+      run.finishedAt ??= Date.now()
       run.state = 'done'
     }
     if (run.botStatus && run.state !== 'done') {
@@ -1187,7 +1243,8 @@ class FixlyWorker {
   private async keepProjectSettings(origin: string): Promise<void> {
     if (this.projectSettings !== null) return
     const seeded: Record<string, ProjectSettings> = {}
-    for (const project of this.projects) seeded[String(project.id)] = copySettings(this.config.legacy)
+    for (const project of this.projects) seeded[String(project.id)] = this.mapping[String(project.id)] || this.cursor
+      ? copySettings(this.config.legacy) : { ...copySettings(this.config.legacy), batch: true, collectSeconds: 60, reuseBatch: true }
     this.projectSettings = seeded
     await this.orca.storage.set(settingsKey(origin), this.projectSettings)
     this.orca.log(`project settings started from the shared settings for ${this.projects.length} project(s)`)
@@ -1211,7 +1268,7 @@ class FixlyWorker {
       }
     }
     if (origin !== this.config.origin) return this.outcome(false, '請先完成連線設定。')
-    if (JSON.stringify(this.settingsFor(id).bot) !== JSON.stringify(bot) || !result.settings.autoStart && this.settingsFor(id).autoStart) {
+    if (JSON.stringify(this.settingsFor(id).bot) !== JSON.stringify(bot) || !!result.settings.batch !== !!this.settingsFor(id).batch || !result.settings.autoStart && this.settingsFor(id).autoStart) {
       // Waiting cards stay visible for manual assignment after a route change.
       this.queue = this.queue.filter(item => item.projectId !== id)
       await this.saveQueue()
@@ -1460,8 +1517,8 @@ class FixlyWorker {
     const target = this.mapping[String(fixlyProject)]
     if (!target) return fail('請先在「專案」分頁為這個 Fixly 專案選擇 Orca 專案。')
     const key = runKey(fixlyProject, card)
-    const existing = this.runs[key]
-    if (this.starting.has(key) || (existing && existing.state !== 'done')) {
+    if (this.starting.has(key) || this.activeRun(fixlyProject, card) ||
+        (this.settingsFor(fixlyProject).batch && this.queue.some(q => q.projectId === fixlyProject && q.cardId === card && q.failure))) {
       return fail('這張卡片已經交給 agent 了。')
     }
     this.starting.add(key)
@@ -1484,6 +1541,7 @@ class FixlyWorker {
       if (!latest || this.mapping[String(fixlyProject)] !== target || this.token !== connection.token) return fail('專案設定已變更，請重新整理。')
       const prompt = latest.aiPrompt ?? ''
       if (manual && !settings.bot) return fail('請先選擇 Bot。')
+      if (!settings.bot && this.activeCount() > this.config.maxAgents) return fail('已達同時處理上限，請稍後再試。', true)
       if (settings.bot) {
         if (this.activeCount() > this.config.maxAgents) return fail('已達同時處理上限，請稍後再試。', true)
         return await this.startBot(connection, target, fixlyProject, summary, settings.bot, settings.finish, prompt, manual)
@@ -1567,7 +1625,8 @@ class FixlyWorker {
     cardId: number,
     origin: string,
     settings: ProjectSettings,
-    rules: string
+    rules: string,
+    batch?: string
   ): Promise<{ workspaceId: string; terminalId: string; environmentId: string } | { refused: string; busy?: boolean }> {
     const cli = this.config.remoteProjects ? orcaCli() : null
     if (!cli) return { refused: '找不到 Orca CLI，無法使用遠端 Orca 的專案。' }
@@ -1580,13 +1639,13 @@ class FixlyWorker {
       if (!workspaceId) return { refused: '找不到這個資料夾專案的工作區。' }
       const busy = Object.values(this.runs).find((run) => run.workspaceId === workspaceId && run.state !== 'done')
       if (busy) return { refused: `這個資料夾已有 agent 在處理${cardName(busy)}，完成後再交給下一張。`, busy: true }
-      const prompt = agentPrompt(origin, projectId, cardId, settings.finish, 'folder', rules)
+      const prompt = batch ?? agentPrompt(origin, projectId, cardId, settings.finish, 'folder', rules)
       const command = remoteAgentCommand(settings.agent, prompt, settings.permissions, choiceOf(settings))
       const terminalId = await startRemoteTerminal(cli, environmentId, workspaceId, title, command)
       return { workspaceId, terminalId, environmentId }
     }
     const worktree = await createRemoteWorktree(cli, environmentId, target.orcaProjectId, workspaceName(projectId, cardId))
-    const prompt = agentPrompt(origin, projectId, cardId, settings.finish, 'worktree', rules)
+    const prompt = batch ?? agentPrompt(origin, projectId, cardId, settings.finish, 'worktree', rules)
     try {
       const command = remoteAgentCommand(settings.agent, prompt, settings.permissions, choiceOf(settings))
       const terminalId = await startRemoteTerminal(cli, environmentId, worktree.id, title, command)
@@ -1620,7 +1679,12 @@ class FixlyWorker {
         }
         if (next === run.state) continue
         run.state = next
+        if (next === 'done') {
+          run.finishedAt ??= Date.now()
+          if (run.batchId) run.batchState = 'interrupted'
+        }
         changed = true
+        if (run.batchId) continue
         const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
         if (next === 'done') void this.notify('Fixly：agent 已完成', label)
         if (next === 'blocked' || next === 'waiting') void this.notify('Fixly：agent 需要你回應', label)
@@ -1689,8 +1753,12 @@ class FixlyWorker {
 
   private activeCount(): number {
     const keys = new Set(this.starting)
-    for (const [key, run] of Object.entries(this.runs)) if (!run.parked && ACTIVE_STATES.has(run.state)) keys.add(key)
-    return keys.size
+    const batches = new Map<string, number>()
+    for (const [key, run] of Object.entries(this.runs)) if (!run.parked && ACTIVE_STATES.has(run.state)) {
+      if (run.batchId) batches.set(run.batchId, run.capacity ?? 1)
+      else keys.add(key)
+    }
+    return keys.size + [...batches.values()].reduce((a,b) => a + b, 0)
   }
 
   private enqueue(items: Queued[]): number {
@@ -1698,7 +1766,7 @@ class FixlyWorker {
     for (const item of items) {
       const key = runKey(item.projectId, item.cardId)
       if (this.queue.some((queued) => runKey(queued.projectId, queued.cardId) === key)) continue
-      if (this.runs[key] && this.runs[key].state !== 'done') continue
+      if (this.activeRun(item.projectId, item.cardId)) continue
       this.queue.push(item)
       added += 1
     }
@@ -1731,10 +1799,252 @@ class FixlyWorker {
     if (this.stopped || this.cycling || !this.connectionInfo() || this.authFailed) return Promise.resolve()
     const run = this.drainNow().finally(() => {
       this.draining = null
+      this.scheduleBatch()
       this.publish()
     })
     this.draining = run
     return run
+  }
+
+  // One fixed window per project. Persist the deadline so later arrivals and
+  // restarts cannot postpone dispatch indefinitely.
+  private scheduleBatch(): void {
+    if (this.batchTimer) clearTimeout(this.batchTimer)
+    this.batchTimer = null
+    if (this.stopped || this.authFailed || this.backoffMs || !this.connectionInfo()) return
+    const now = Date.now()
+    const deadline = this.queue.reduce((at, q) =>
+      q.collectUntil && q.collectUntil > now ? Math.min(at, q.collectUntil) : at, Infinity)
+    if (!Number.isFinite(deadline)) return
+    this.batchTimer = setTimeout(() => {
+      this.batchTimer = null
+      // Collect events that arrived since the first card, including later pages.
+      if (!this.stopped) void this.cycle()
+    }, deadline - now)
+  }
+
+  private planner(projectId: number): Run | undefined {
+    const settings = this.settingsFor(projectId)
+    if (!settings.batch || settings.bot || settings.reuseBatch === false) return
+    return Object.values(this.runs).find(run =>
+      run.projectId === projectId && run.batchId && run.agent === settings.agent &&
+      run.state !== 'done' && !run.blocked && !run.parked &&
+      !['decision','paused','interrupted','blocked'].includes(run.batchState ?? ''))
+  }
+
+  /** Validate identity again before addressing the original process, locally or over SSH. */
+  private async batchDestination(run: Run, target: Mapping, cli: CliRun, resume: boolean) {
+    if (!run.batchLogin || run.batchLogin !== this.connection.login) return null
+    const environment = run.remote?.environmentId ?? 'local'
+    if (hostOf(target.hostId) !== (run.remote ? RUNTIME + environment : 'local') ||
+        (run.remote && !this.config.remoteProjects) || !run.anchor || !run.workspaceId ||
+        (target.kind === 'folder') !== (run.isolation === 'folder')) return null
+    const result = await cli(['worktree', 'show', '--environment', environment, '--worktree', workspaceSelector(run.workspaceId)], 20_000)
+    const row = isRecord(result) && isRecord(result.worktree) ? result.worktree : null
+    const address = row && isRecord(row.address) ? row.address : null
+    const branch = typeof row?.branch === 'string' ? row.branch.split('/').pop() : null
+    if (!row || row.id !== run.workspaceId || row.repoId !== target.orcaProjectId || row.isArchived ||
+        (row.hostId && row.hostId !== 'local') || (run.remote && address?.environment !== environment) ||
+        (target.kind === 'git' && (row.isMainWorktree !== false || branch !== workspaceName(run.projectId, run.anchor))) ||
+        (target.kind === 'folder' && row.path !== (target.path ?? this.orcaProjects.find(p =>
+          p.key === projectKey(target.orcaProjectId, target.hostId))?.path))) return null
+    if (!run.terminalId) return resume ? { environment, live: false } : null
+    let response: unknown
+    try {
+      response = await cli(['terminal', 'show', '--environment', environment, '--terminal', run.terminalId], 20_000)
+    } catch (error) {
+      if (resume && error instanceof RemoteError && /not found|unknown terminal|no such terminal|terminal_not_found/i.test(error.message))
+        return { environment, live: false }
+      throw error
+    }
+    const term = isRecord(response) && isRecord(response.terminal) ? response.terminal : null
+    if (!term || term.handle !== run.terminalId || term.worktreeId !== run.workspaceId ||
+        term.orphaned || term.connected === false && !term.exited && !term.closed) return null
+    return { environment, live: !term.exited && !term.closed }
+  }
+
+  private async sendBatch(cli: CliRun, run: Run, environment: string, prompt: string): Promise<void> {
+    const sent = await cli(['orchestration', 'send', '--environment', environment, '--to', run.terminalId!,
+      '--type', 'handoff', '--subject', 'Fixly batch ' + run.batchId, '--body', prompt], 60_000)
+    if (!isRecord(sent) || typeof sent.messageId !== 'string') throw new Error('Missing receipt')
+  }
+
+  private async dispatchBatch(items: Queued[], slots: number, prior?: Run): Promise<void> {
+    const projectId = items[0].projectId
+    const target = this.mapping[String(projectId)]
+    const settings = this.settingsFor(projectId)
+    const connection = this.connectionInfo()
+    if (!connection || !target || !settings.batch || settings.bot) return
+    const current = () => !this.stopped && !this.clearingCredentials && this.config.origin === connection.origin &&
+      this.token === connection.token && this.mapping[String(projectId)] === target &&
+      JSON.stringify(this.settingsFor(projectId)) === JSON.stringify(settings)
+    const keys = items.map(q => runKey(projectId, q.cardId))
+    for (const key of keys) this.starting.add(key)
+    let reserved = false
+    let marker = ''
+    try {
+      const latest = await listProjects(connection)
+      const project = latest.projects.find(p => p.id === projectId)
+      if (!project || !current() || !latest.login || latest.login !== this.connection.login) return
+      const cli = orcaCli()
+      const destination = prior && cli ? await this.batchDestination(prior, target, cli, false) : null
+      const board = await this.readBoard(connection, project)
+      if (!board || !current()) return
+      const eligible = new Map(board.open.filter(canAssign).map(c => [c.id, c]))
+      const cards: CardSummary[] = []
+      for (const q of items) {
+        const card = eligible.get(q.cardId)
+        if (card && this.queue.includes(q) && !this.activeRun(projectId, q.cardId)) cards.push(card)
+      }
+      const remove = (all: boolean) => {
+        this.queue = this.queue.filter(q => !items.includes(q) || (!all && eligible.has(q.cardId)))
+      }
+      remove(false)
+      if (!cards.length) { await this.saveQueue(); return }
+      if (prior && (!destination?.live || !cli || prior.state === 'done')) {
+        // Keep new arrivals queued. A missing receipt or an unverified workspace
+        // never authorizes a competing writer.
+        void this.notify('Fixly：請核對原批次工作區', project.name)
+        return
+      }
+      const isolation = target.kind === 'folder' ? 'folder' : 'worktree'
+      if (!prior && isolation === 'folder' && Object.values(this.runs).some(r =>
+        r.state !== 'done' && this.mapping[String(r.projectId)]?.orcaProjectId === target.orcaProjectId &&
+        hostOf(this.mapping[String(r.projectId)]?.hostId) === hostOf(target.hostId))) return
+      const anchor = prior?.anchor ?? cards[0].id
+      const batchId = prior?.batchId ?? randomUUID()
+      const capacity = prior?.capacity ?? Math.min(slots, cards.length, isolation === 'folder' ? 1 : 8)
+      const prompt = batchPrompt(connection.origin, projectId, cards.map(c => c.id), capacity,
+        settings.finish, isolation, project.aiPrompt ?? '', prior ? 'append' : 'start')
+      // Persist *before* sending. On a crash only a human can clear this hold.
+      for (const q of items) q.failure = { attempts: 1, automatic: false, reason: '批次派送未確認，請先核對原工作區。' }
+      await this.saveQueue()
+      reserved = true
+      if (!current()) return
+      let workspaceId: string, terminalId: string | null, remote = prior?.remote
+      if (prior && cli && destination) {
+        await this.sendBatch(cli, prior, destination.environment, prompt)
+        workspaceId = prior.workspaceId
+        terminalId = prior.terminalId
+      } else {
+        marker = runKey(projectId, anchor)
+        const launch: Launch = {
+          settings, marker: promptMarker(projectId, anchor),
+          branch: new RegExp(`(^|/)${workspaceName(projectId, anchor)}$`),
+          workspaceIds: new Set(), until: Date.now() + LAUNCH_WINDOW_MS
+        }
+        this.launches.set(marker, launch)
+        const started = hostOf(target.hostId).startsWith(RUNTIME)
+          ? await this.launchRemote(target, projectId, anchor, connection.origin, settings, '', prompt)
+          : isolation === 'folder'
+            ? await this.launchInFolder(target, launch, prompt)
+            : await this.orca.host.call('workspace.create', {
+                projectId: target.orcaProjectId, ...(target.hostId ? { hostId: target.hostId } : {}),
+                name: workspaceName(projectId, anchor), agent: settings.agent, prompt
+              })
+        if ('refused' in started) {
+          this.launches.delete(marker)
+          if (started.busy) for (const q of items) delete q.failure
+          else for (const q of items) q.failure!.reason = started.refused
+          await this.saveQueue()
+          return
+        }
+        workspaceId = started.workspaceId
+        terminalId = started.terminalId ?? null
+        if ('environmentId' in started && typeof started.environmentId === 'string') remote = { environmentId: started.environmentId }
+        launch.workspaceIds.add(workspaceId)
+      }
+      const startedAt = Date.now()
+      for (const card of cards) this.runs[runKey(projectId, card.id)] = {
+        projectId, cardId: card.id, ...(card.key ? { key: card.key } : {}), title: card.title,
+        batchId, batchLogin: latest.login, anchor, capacity, workspaceId, terminalId, isolation, startedAt, agent: settings.agent,
+        ...(remote ? { remote } : {}), state: prior?.state ?? 'starting'
+      }
+      await this.saveRuns()
+      remove(true)
+      await this.saveQueue()
+      void this.notify(prior ? 'Fixly：已通知原主 Agent' : 'Fixly：已交給主 Agent 規劃', project.name + ' · ' + cards.length)
+    } catch (error) {
+      if (marker) this.launches.delete(marker)
+      if (error instanceof FixlyError && error.kind === 'auth') this.failed(error)
+      void this.notify(reserved ? 'Fixly：批次派送未確認，請先核對原工作區。' : 'Fixly：無法核對批次，保留佇列。', String(projectId))
+    } finally {
+      for (const key of keys) this.starting.delete(key)
+    }
+  }
+
+  private resuming = new Set<string>()
+
+  private async resumeBatch(projectId: number, cardId: number, startedAt: number): Promise<Outcome> {
+    await this.settle()
+    const source = this.findRun(projectId, cardId)
+    const id = source?.batchId
+    const target = this.mapping[String(projectId)]
+    const settings = this.settingsFor(projectId)
+    const connection = this.connectionInfo()
+    const cli = orcaCli()
+    const fail = () => this.outcome(false, '請先核對原批次工作區與執行狀態。')
+    if (!id || !source || !source.anchor || !target || !connection || !cli || this.resuming.size ||
+        source.startedAt !== startedAt || !settings.batch || settings.bot ||
+        settings.agent !== source.agent) return fail()
+    this.resuming.add(id)
+    let sent = false
+    try {
+      const destination = await this.batchDestination(source, target, cli, true)
+      if (!destination) return fail()
+      const all = Object.values(this.runs)
+      if (all.some(r => r.batchId !== id && r.state !== 'done' && r.workspaceId === source.workspaceId &&
+        r.remote?.environmentId === source.remote?.environmentId)) return fail()
+      const group = all.filter(r => r.batchId === id && r.projectId === projectId && r.workspaceId === source.workspaceId)
+      const available = this.config.maxAgents - this.activeCount() +
+        (group.some(r => r.state !== 'done' && !r.parked) ? source.capacity ?? 1 : 0)
+      if (available < 1) return fail()
+      const latest = await listProjects(connection)
+      const project = latest.projects.find(p => p.id === projectId)
+      if (!project || !latest.login || latest.login !== this.connection.login) return fail()
+      const board = await this.readBoard(connection, project)
+      if (!board || this.mapping[String(projectId)] !== target || JSON.stringify(this.settingsFor(projectId)) !== JSON.stringify(settings) ||
+        this.runs[runKey(projectId, cardId)] !== source) return fail()
+      const safe = [...board.open, ...board.progress].filter(c => !c.blockedReason &&
+        (canAssign(c) || (isMine(c.assignee, latest.login) &&
+          ![c.work?.state, c.work?.mode].some(s => s && ['paused','decision','deletion','blocked','review'].includes(s)))))
+      const rows = group.filter(r => safe.some(c => c.id === r.cardId))
+      if (!rows.includes(source)) return this.outcome(false, '原批次目前沒有可續辦的卡片。')
+      const capacity = Math.min(available, source.capacity ?? 1)
+      const prompt = batchPrompt(connection.origin, projectId, rows.map(r => r.cardId),
+        capacity, settings.finish, source.isolation, project.aiPrompt ?? '', 'resume')
+      sent = true
+      let terminal = source.terminalId
+      if (destination.live) await this.sendBatch(cli, source, destination.environment, prompt)
+      else if (source.remote) {
+        const command = remoteAgentCommand(settings.agent, prompt, settings.permissions, choiceOf(settings))
+        terminal = await startRemoteTerminal(cli, destination.environment, source.workspaceId, 'Fixly batch', command)
+      } else {
+        const launch: Launch = { settings, marker: promptMarker(projectId, rows[0].cardId), branch: /^$/,
+          workspaceIds: new Set([source.workspaceId]), until: Date.now() + LAUNCH_WINDOW_MS }
+        this.launches.set(id, launch)
+        try {
+          const started = await this.orca.host.call('agent.launch', { workspaceId: source.workspaceId, agent: settings.agent, prompt })
+          terminal = started.terminalId ?? null
+        } finally {
+          this.launches.delete(id)
+        }
+      }
+      for (const row of rows) {
+        row.terminalId = terminal
+        row.capacity = capacity
+        row.state = 'working'
+        row.batchState = 'working'
+        delete row.finishedAt
+        delete row.parked
+      }
+      await this.saveRuns()
+      return this.outcome(true, '已送出原批次續辦指令。')
+    } catch {
+      return sent ? this.outcome(false, '續辦結果未確認，請先核對原工作區。') : fail()
+    } finally {
+      this.resuming.delete(id)
+    }
   }
 
   private async drainNow(): Promise<void> {
@@ -1742,11 +2052,21 @@ class FixlyWorker {
     const notified = new Set<string>()
     while (!this.stopped && !this.authFailed) {
       const slots = this.config.maxAgents - this.activeCount()
+      const ready = this.queue.filter(q => !deferred.has(q) && !q.failure && (q.collectUntil ?? 0) <= Date.now() &&
+        !this.resuming.size && this.settingsFor(q.projectId).batch && !this.settingsFor(q.projectId).bot)
+      const first = ready.find(q => slots > 0 || this.planner(q.projectId))
+      if (first) {
+        const group = ready.filter(q => q.projectId === first.projectId)
+        for (const q of group) deferred.add(q)
+        await this.dispatchBatch(group, slots, this.planner(first.projectId))
+        continue
+      }
       if (slots <= 0) break
       // Only independent Git bot handoffs can overlap. Keep a folder's single
       // writer and the launch hooks for ordinary agents serialized.
       const batch: Queued[] = []
       for (const item of this.queue) {
+        if (this.settingsFor(item.projectId).batch && !this.settingsFor(item.projectId).bot) continue
         if (deferred.has(item) || this.attempted.has(item) || item.failure?.automatic === false) continue
         const parallel = this.mapping[String(item.projectId)]?.kind === 'git' && this.settingsFor(item.projectId).bot
         if (!parallel && batch.length) break
@@ -1819,6 +2139,7 @@ class FixlyWorker {
     if (project === null || !this.mapping[String(project)]) return this.outcome(false, '請先在「專案」分頁為這個 Fixly 專案選擇 Orca 專案。')
     const cards = (this.cards.get(project)?.open ?? []).filter(card => canAssign(card) && !this.activeRun(project, card.id))
     const added = this.enqueue(cards.map((card) => ({ projectId: project, cardId: card.id })))
+    for (const item of this.queue) if (item.projectId === project) delete item.collectUntil
     await this.saveQueue()
     await this.drainQueue()
     return this.queueOutcome(project, added > 0 ? `已排入 ${added} 張卡片，最多同時 ${this.config.maxAgents} 個 agent 處理。` : '沒有可排入的卡片。')
@@ -1953,6 +2274,7 @@ class FixlyWorker {
 
   private async forgetRun(projectId: unknown, cardId: unknown): Promise<Outcome> {
     const run = this.findRun(projectId, cardId)
+    if (run?.batchId && run.batchState !== 'resolved') return this.outcome(false, '請先核對原批次工作區與執行狀態。')
     if (run?.botStatus && run.state !== 'done') return this.outcome(false, '請先確認 Bot 已停止並標記中斷。')
     if (run) {
       delete this.runs[runKey(run.projectId, run.cardId)]
@@ -2036,9 +2358,28 @@ class FixlyWorker {
 
   private async agentChanged(payload: PluginEvents['agent.status.changed']): Promise<void> {
     if (!payload.terminalId) return
+    const linked = Object.values(this.runs).filter(item => item.batchId && item.terminalId === payload.terminalId &&
+      !item.remote && !['review','resolved'].includes(item.batchState ?? ''))
+    if (linked.length) {
+      for (const row of linked) {
+        row.state = payload.state
+        if (payload.state === 'done') {
+          row.batchState = 'interrupted'
+          row.finishedAt ??= Date.now()
+        }
+      }
+      await this.saveRuns()
+      this.publish()
+      if (payload.state === 'done') {
+        this.needsRefresh = true
+        await this.cycle()
+      }
+      return
+    }
     const run = Object.values(this.runs).find((item) => item.terminalId === payload.terminalId)
-    if (!run || run.state === payload.state || this.cards.get(run.projectId)?.review.some(card => card.id === run.cardId)) return
+    if (!run || run.batchId || run.state === payload.state || this.cards.get(run.projectId)?.review.some(card => card.id === run.cardId)) return
     run.state = payload.state
+    if (run.state === 'done') run.finishedAt ??= Date.now()
     await this.saveRuns()
     this.publish()
     const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
@@ -2059,7 +2400,7 @@ class FixlyWorker {
 
   private activeRun(projectId: number, cardId: number): boolean {
     const run = this.runs[runKey(projectId, cardId)]
-    return Boolean(run && run.state !== 'done')
+    return Boolean(run && (run.state !== 'done' || (run.batchId && run.batchState !== 'resolved' && run.batchState !== 'review')))
   }
 
   private summary(): string {
@@ -2118,6 +2459,10 @@ class FixlyWorker {
         projectId: run.projectId,
         cardId: run.cardId,
         key: run.key ?? listed?.key ?? null,
+        ...(run.batchId ? { batchId: run.batchId, batchState: run.batchState ?? listed?.work?.state ?? 'unassigned' } : {}),
+        ...(run.submittedAt ? { submittedAt: run.submittedAt } : {}),
+        ...(run.finishedAt ? { finishedAt: run.finishedAt } : {}),
+        ...(run.returned ? { returned: true } : {}),
         ...(run.botStatus ? { botStatus: run.botStatus, hasChat: Boolean(run.chat) } : {}),
         claimed: run.botStatus ? Boolean(run.claimant) : listed ? Boolean(listed.assignee) : board ? true : null,
         blocked: Boolean(run.blocked),

@@ -1,0 +1,39 @@
+import { assert, test } from 'orca/testing'
+import { defaultProjectSettings, readSettings, applyChange } from './project-settings.ts'
+
+test('new and existing projects preserve their own dispatch mode across restarts', () => {
+  const fresh = defaultProjectSettings()
+  assert.equal(fresh.batch, true)
+  assert.equal(fresh.collectSeconds, 60)
+  assert.equal(fresh.reuseBatch, true)
+  const old = readSettings({ agent: 'codex', autoStart: false })
+  assert.equal(old.batch, false)
+  assert.equal(old.agent, 'codex')
+  assert.equal(old.autoStart, false)
+  const batch = applyChange(old, { bot: null, batch: true, collectSeconds: 1, reuseBatch: false })
+  if (!batch.ok) throw Error(batch.reason)
+  assert.deepEqual(readSettings(batch.settings), batch.settings)
+  const bot = { lead: '11111111-2222-3333-4444-555555555555', mode: 'single', members: [] }
+  assert.deepEqual(readSettings({ bot }).bot, bot)
+  const routed = applyChange(batch.settings, { bot, autoStart: false })
+  if (!routed.ok) throw Error(routed.reason)
+  assert.deepEqual(readSettings(routed.settings).bot, bot)
+  const again = applyChange(routed.settings, { bot: null, batch: false, collectSeconds: 600 })
+  if (!again.ok) throw Error(again.reason)
+  assert.equal(again.settings.bot, undefined)
+  assert.equal(again.settings.batch, false)
+  assert.equal(again.settings.reuseBatch, false)
+  assert.equal(again.settings.collectSeconds, 600)
+})
+
+test('malformed batch preferences never silently change the route or save an invalid interval', () => {
+  const original = defaultProjectSettings()
+  for (const collectSeconds of [0, -1, 1.5, 601, '60', null, NaN, Infinity]) {
+    assert.equal(applyChange(original, { collectSeconds }).ok, false)
+    assert.equal(readSettings({ collectSeconds }).collectSeconds, 60)
+  }
+  assert.equal(applyChange(original, { batch: 'yes' }).ok, false)
+  assert.equal(applyChange(original, { reuseBatch: 1 }).ok, false)
+  assert.equal(readSettings({ batch: 'true' }).batch, false)
+  assert.equal(original.collectSeconds, 60)
+})

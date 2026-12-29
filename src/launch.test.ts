@@ -112,6 +112,8 @@ test('new assignments, returns and approved continuations distinguish followup, 
     assert.ok(prompt.includes('缺同版證據或仍可部分補驗時保留認領'))
     assert.ok(prompt.includes('責任人、下一步與恢復條件'))
     assert.ok(prompt.includes('remaining: human_intervention'))
+    assert.ok(prompt.includes('assessment') && prompt.includes('no_team_action=true'))
+    assert.ok(prompt.includes('resume_card') && prompt.includes('mode=blocked') && prompt.includes('scheduled=false'))
     assert.ok(prompt.includes('固定版本、裝置或環境') && prompt.includes('request_review: true'))
     assert.ok(!prompt.includes('需要補充資料時以淺顯短句使用 report_blocked'))
   }

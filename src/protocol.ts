@@ -3,6 +3,12 @@
 export const DEFAULT_SERVER = 'https://fixly.ing'
 export const DEFAULT_POLL_MINUTES = 1
 export const MAX_POLL_MINUTES = 1440
+export const DEFAULT_COLLECT_SECONDS = 60
+export const MAX_COLLECT_SECONDS = 600
+
+export function validCollectSeconds(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_COLLECT_SECONDS
+}
 
 export function validPollMinutes(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_POLL_MINUTES
@@ -13,7 +19,7 @@ export type ConnectionState = 'unconfigured' | 'checking' | 'ok' | 'error'
 /** Orca's own status names, plus `starting` before the agent reports any. */
 export type RunState = 'starting' | 'working' | 'blocked' | 'waiting' | 'done'
 
-export type Checkpoint = { mode: string; state: string; step: string; eta: string; evidence: string; urgency: string; expected: string }
+export type Checkpoint = { mode: string; state: string; step: string; eta: string; evidence: string; urgency: string; expected: string; scheduled?: boolean; returned?: boolean }
 
 export interface QueueCard {
   work?: Checkpoint
@@ -60,6 +66,10 @@ export type BotOption = { id: string; name: string; paused: boolean }
 
 export type ProjectSettings = {
   bot?: BotRoute
+  /** A bot route takes precedence. Older projects without a choice keep per-card dispatch. */
+  batch?: boolean
+  collectSeconds?: number
+  reuseBatch?: boolean
   agent: AgentName
   /** Model and reasoning effort per agent; empty keeps the agent's own setting. */
   choices: Record<AgentName, { model: string; effort: string }>
@@ -74,6 +84,9 @@ export type ProjectSettings = {
 /** A change to one project's settings: only the fields given change. */
 export interface ProjectSettingsChange {
   bot?: BotRoute | null
+  batch?: boolean
+  collectSeconds?: number
+  reuseBatch?: boolean
   agent?: AgentName
   /** The model and/or effort of one agent; an empty string keeps that agent's own setting. */
   choice?: { agent: AgentName; model?: string; effort?: string }
@@ -117,6 +130,12 @@ export interface QueueProject {
 export type Isolation = 'worktree' | 'folder'
 
 export interface RunView {
+  batchId?: string
+  batchState?: string
+  returned?: boolean
+  /** Dispatch observations, in milliseconds since the epoch. */
+  finishedAt?: number
+  submittedAt?: number
   hasChat?: boolean
   botStatus?: 'pending' | 'sent' | 'claimed' | 'reported' | 'closed' | 'stopped' | 'unknown'
   projectId: number
@@ -231,6 +250,7 @@ declare module 'orca' {
     'fixly.release': { input: { projectId: number; cardId: number; manual: ManualCard }; output: Outcome }
     'fixly.chat': { input: { projectId: number; cardId: number }; output: Outcome }
     'fixly.interrupt': { input: { projectId: number; cardId: number; startedAt: number }; output: Outcome }
+    'fixly.resumeBatch': { input: { projectId: number; cardId: number; startedAt: number }; output: Outcome }
     /** Queues every waiting card of a project; they start as agent slots free up. */
     'fixly.startAll': { input: { projectId: number }; output: Outcome }
     'fixly.retryFailed': { input: { projectId: number }; output: Outcome }

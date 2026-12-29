@@ -2,9 +2,19 @@
 
 客戶不必學會使用 GitHub Issues，就能在 [Fixly](https://fixly.ing) 直接描述遇到的問題、貼上截圖，並在同一張卡片追蹤修復進度。
 
-例如，客戶只要寫下「按下儲存後，剛填好的地址就消失了」，再附上畫面。團隊將 Fixly 專案連到 Orca 並啟用自動處理後，外掛會為新卡片建立獨立工作區，交給 Claude Code、Codex、指定 Bot 或主控 Bot 團隊檢查、修復，再把處理結果回報到原卡片。團隊可在 Orca 側邊欄查看進度、手動指派，或保留人工審查後再結案。
+例如，客戶只要寫下「按下儲存後，剛填好的地址就消失了」，再附上畫面。將 Fixly 專案連到 Orca 後，可由主 Agent 檢視整批卡片再分工，也可逐張啟動 Claude Code、Codex，或指定 Bot。團隊可在側邊欄查看每張卡的進度與送驗情形。
 
-**Fixly for Orca** lets customers report a problem in their own words and attach screenshots without learning GitHub Issues. With automatic processing enabled, Orca opens a separate workspace for each new report, hands it to Claude Code, Codex, a specific bot or a bot team to investigate and fix, and posts the result on the original card. Customers can follow the conversation right where they reported the problem.
+**Fixly for Orca** lets customers report a problem in their own words and attach screenshots. A lead agent can plan work across related cards, or you can assign each report to Claude Code, Codex, a specific bot or a bot team. Each card keeps its own progress, evidence and review.
+
+## 0.30.0 整批規劃
+
+在「專案」選擇派工方式。既有專案保留原設定，新專案預設整批規劃。收到第一張新卡後開始收集同專案卡片，預設 60 秒，可設定 1 到 600 秒。事件輪詢與連線狀況會影響收到新卡的時間。手動全部交辦會略過收集等待。直接選一張卡仍可個別啟動。
+
+派工前外掛會再次核對可認領的卡片。主 Agent 先讀完整批，再依相依、共通原因與寫入範圍決定分組和人數。並行上限包含主 Agent，外掛會為這批預留最多可用名額。協作依代理工具與授權執行，資料夾只允許單一寫入者。主 Agent 逐張回報及送驗。
+
+開啟「新卡優先通知同專案的原主 Agent」後，僅在可核對原帳號、工作區與終端時追加。送達不明時先查原對話與卡片，確認沒有進行中的工作才取消保留的佇列再處理。若先前工作停止，請在外掛確認原工作區並選「續辦原批次」。續辦會排除已送審、暫停、等待決策、其他人負責及無法處理的卡。
+
+派工主機保存每張卡最近一次的派工來源、起始時間與觀察到的送審、退回和結束狀態。不同主機的外掛不共用佇列，同專案只在一台主機啟用自動派工。
 
 Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in to Fixly and create an account key under **My API keys** with MCP sharing enabled. Paste it once into **Settings → Plugin API key**. For each trusted agent host, choose **Set up Fixly MCP → Verify and configure**. This stores a copy in the user configuration of Claude Code and, since v0.23, Codex (`~/.codex/config.toml`), Pi 0.99+ (`~/.pi/agent/mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json`, needs the `agy` command), whichever that host has. Restart running agents afterwards. Since v0.24 the plugin also adds Fixly to Orca’s own **Settings → MCP servers** (https://fixly.ing/mcp). Sign in there once and agents in that Orca can use it without a key; remove any Fixly server you added by hand, since Orca does not merge the two. **Setup guide** in the same place opens the Fixly site’s page on every way to connect an agent, including signing in without a key where the site allows it. Existing read-only keys need an explicit upgrade in Fixly. Revoking a shared key disconnects both clients. Choose **English** at the top of the sidebar. Choose **繁中** to switch back. Orca remembers the panel language. Licensed under Apache-2.0.
 
@@ -231,6 +241,8 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 - **瀏覽器工具**：Claude Code 偵測到 Claude in Chrome 時會詢問是否使用你的瀏覽器（含已登入的網站），處理卡片的 agent 請選「否」。
 
 ## 開發
+
+0.29.0 搭配 Fixly 1.0.0 會區分退回、重查及排程狀態。既有唯讀巡檢也會列出尚無提醒的團隊續辦卡。回查時間本身不會啟動代理。受阻時先核對實際環境用途與已回填的證據。只有原帳號持續負責且能證實阻礙可解除，才可恢復自己的 MCP 標記。
 
 ```sh
 orca plugin validate .
