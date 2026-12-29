@@ -96,6 +96,7 @@ function projectLabel(label: string): string {
 const serverDraft = atom<string | null>(null)
 const pollDraft = atom<string | null>(null)
 const collectDraft = atom<{ projectId: number; origin: string | null; seconds: string } | null>(null)
+const waitDraft = atom<{ projectId: number; origin: string | null; minutes: string } | null>(null)
 
 function parseMinutes(input: string): number | null {
   const minutes = Number(input.trim())
@@ -382,6 +383,7 @@ function CardRow(current: PanelState, project: QueueProject, card: QueueCard, di
             : uncertain ? <Badge tone="warning">{t('派送待確認', 'Check delivery')}</Badge>
             : card.dispatched ? <Badge tone="accent">{t('已派送', 'Dispatched')}</Badge>
             : card.failure ? <Badge tone="danger">{t('派送失敗', 'Dispatch failed')}</Badge>
+            : card.collection?.active ? <Badge tone="accent">{t('看板收集中', 'Collecting on board')}</Badge>
             : card.queued ? <Badge tone="accent">{t('排隊中', 'Queued')}</Badge> : null}
           {card.listName ? <Badge>{card.listName}</Badge> : null}
           <Text muted size="xs">{cardNumber(card.key, card.id)}</Text>
@@ -983,7 +985,18 @@ function BatchSettings(current: PanelState, project: QueueProject, working: bool
   const draft = read(collectDraft)
   const stored = settings.collectSeconds ?? DEFAULT_COLLECT_SECONDS
   const input = draft?.projectId === projectId && draft.origin === current.server ? draft.seconds : String(stored)
-  const label = t('自動收集時間（秒）', 'Collection window (seconds)')
+  const label = t('閒置時間（秒）', 'Idle interval (seconds)')
+  const maximum = settings.maxWaitMinutes ?? 60
+  const draftMax = read(waitDraft)
+  const waitText = draftMax?.projectId === projectId && draftMax.origin === current.server ? draftMax.minutes : String(maximum)
+  const wait = Number(waitText)
+  const invalid = !/^\d+$/.test(waitText.trim()) || wait < 1 || wait > 1440 || wait * 60 < stored
+  const waitLabel = t('最長等待（分鐘）', 'Maximum wait (minutes)')
+  const saveWait = () => {
+    if (invalid || wait === maximum) return
+    void act(`project:${projectId}`, () => plugin.request('fixly.projectSettings', { projectId, change: { maxWaitMinutes: wait } }))
+      .then(ok => { if (ok) set(waitDraft, null) })
+  }
   const parse = (value: string) => /^\d+$/.test(value.trim()) && validCollectSeconds(Number(value)) ? Number(value) : null
   const seconds = parse(input)
   const save = (value: string) => {
@@ -1002,6 +1015,14 @@ function BatchSettings(current: PanelState, project: QueueProject, working: bool
           onPress={() => save(input)}>{t('套用秒數', 'Apply window')}</Button>
       </Row>
     </Field>
+    <Field label={waitLabel} error={invalid ? t('請輸入 1 至 1440 的整數，且不得短於閒置時間。', 'Enter 1–1440 whole minutes covering the idle interval.') : undefined}>
+      <Row gap="xs">
+        <Input label={waitLabel} labelHidden value={waitText} invalid={invalid} disabled={working}
+          onChange={minutes => set(waitDraft, { projectId, origin: current.server, minutes })} onSubmit={saveWait} />
+        <Button disabled={working || invalid || wait === maximum} onPress={saveWait}>{t('套用分鐘', 'Apply minutes')}</Button>
+      </Row>
+    </Field>
+    <Text size="sm" muted>{t('每收到一張新卡會重新計時，最長等待從首張算起。緊急卡優先。看板手動收集期間，須等結束收集才交付。', 'New arrivals reset the idle interval. Maximum wait starts with the first card. Urgent cards go first. Manual collections wait for release.')}</Text>
     <Switch label={t('新卡優先通知同專案的原主 Agent', 'Prefer the active lead for new cards in this project')}
       checked={settings.reuseBatch !== false} disabled={working}
       onChange={reuseBatch => changeProject(projectId, { reuseBatch })} />
@@ -1036,6 +1057,7 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
         disabled={working}
         onChange={(value) => {
           set(collectDraft, null)
+          set(waitDraft, null)
           if (value === 'team' || value === 'single') {
             changeProject(project.projectId, { bot: { mode: value, lead: settings.bot?.lead ?? '', members: [] }, autoStart: false })
           } else changeProject(project.projectId, { bot: null, batch: value === 'batch' })

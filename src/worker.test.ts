@@ -1119,6 +1119,88 @@ function batchHost(storage: Record<string, any> = {}) {
   })
 }
 
+function arrive(fake: FakeFixly, id: number) {
+  fake.events.push({ eventId: String(++fake.cursor), data: { kind: 'card_created', project_id: 1, card_id: String(id) } })
+}
+
+test('idle restarts only for new cards, capped at 60 minutes across restarts', async () => {
+  const fake = fakeFixly()
+  const mock = batchHost()
+  const real = Date.now
+  const start = real()
+  let minutes = 0
+  try {
+    Date.now = () => start + minutes * 60_000
+    worker = await mountWorker(main, { host: mock })
+    await worker.request('fixly.state')
+    arrive(fake, 4)
+    await worker.request('fixly.refresh')
+    const queued = () => mock.data().storage[`queue:${ORIGIN}`] as { collectUntil: number }[]
+    minutes = 8
+    arrive(fake, 4)
+    await worker.request('fixly.refresh')
+    assert.equal(queued()[0].collectUntil, start + 600_000)
+    for (minutes = 9; minutes <= 54; minutes += 9) {
+      fake.cards[1].push(card(minutes, 'slow'))
+      arrive(fake, minutes)
+      await worker.request('fixly.refresh')
+      assert.equal(queued()[0].collectUntil, start + Math.min(minutes + 10, 60) * 60_000)
+    }
+    assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+    await worker.deactivate()
+    minutes = 59
+    const second = batchHost(mock.data().storage)
+    worker = await mountWorker(main, { host: second })
+    await worker.request('fixly.refresh')
+    assert.equal(paramsOf(second, 'workspace.create').length, 0)
+    minutes = 60
+    await worker.request('fixly.refresh')
+    assert.equal(paramsOf(second, 'workspace.create').length, 1)
+    assert.equal((await worker.request('fixly.state')).runs.length, 7)
+  } finally { Date.now = real }
+})
+
+test('urgent skips idle, never a manual collection, release delivers only eligible cards once', async () => {
+  const fake = fakeFixly()
+  const mock = batchHost()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.state')
+  const urgent = { state: 'unassigned', urgency: 'urgent' }
+  const manual = (active: boolean) => [4,6,7].map(id => ({ ...card(id, 'held'), collection: {id: 8, active}, work: urgent }))
+  fake.cards[1] = manual(true)
+  for (const id of [4,6,7]) arrive(fake, id)
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+  await worker.deactivate()
+  const second = batchHost(mock.data().storage)
+  worker = await mountWorker(main, { host: second })
+  await worker.request('fixly.refresh')
+  assert.equal(paramsOf(second, 'workspace.create').length, 0)
+  fake.cards[1] = manual(false)
+  fake.cards[1][2] = { ...card(7,'claimed'), assignee: 'other@example.com' }
+  await worker.request('fixly.refresh')
+  arrive(fake, 4)
+  await worker.request('fixly.refresh')
+  const calls = paramsOf(second, 'workspace.create')
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].prompt.includes('card_id=[4,6]'))
+})
+
+test('an urgent automatic card can leave before a regular card', async () => {
+  const fake = fakeFixly()
+  const mock = batchHost()
+  worker = await mountWorker(main, {host: mock})
+  await worker.request('fixly.state')
+  fake.cards[1].push({...card(7,'urgent'), work: {state:'unassigned',urgency:'urgent'}})
+  arrive(fake, 4)
+  arrive(fake, 7)
+  await worker.request('fixly.refresh')
+  const calls = paramsOf(mock, 'workspace.create')
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].prompt.includes('card_id=[7]'))
+})
+
 test('40 arrivals survive collection and restart, then one planner sees only eligible IDs of its own project', async () => {
   const fake = fakeFixly()
   const mock = batchHost()
@@ -1214,16 +1296,25 @@ test('a verified existing planner receives one append and resumes only eligible 
   assert.equal(sent.length, 1)
   assert.match(sent[0], /追加卡片/)
   assert.match(sent[0], /card_id=\[7\]/)
+  for (const id of [8,9]) {
+    fake.cards[1].push(card(id,'new'))
+    arrive(fake,id)
+  }
+  arrive(fake,9)
+  await worker.request('fixly.refresh')
+  assert.equal(sent.length, 2)
+  assert.match(sent[1], /重新分組/)
+  assert.match(sent[1], /card_id=\[8,9\]/)
   const added = result.state.runs.find(r => r.cardId === 7)!
   fake.cards[1][0] = { ...card(4, 'hold'), assignee: 'agent@example.com', work: { mode: 'paused', state: 'recheck' } }
   await worker.emit('agent.status.changed', { workspaceId: null, paneKey: 'p', terminalId: 'term_a', state: 'done', receivedAt: 1 })
   await worker.request('fixly.refresh')
-  assert.equal(sent.length, 1)
+  assert.equal(sent.length, 2)
   const resumed = await worker.request('fixly.resumeBatch', { projectId: 1, cardId: 7, startedAt: added.startedAt })
   assert.ok(resumed.ok)
-  assert.equal(sent.length, 2)
-  assert.match(sent[1], /原批次續辦/)
-  assert.match(sent[1], /card_id=\[7\]/)
+  assert.equal(sent.length, 3)
+  assert.match(sent[2], /原批次續辦/)
+  assert.match(sent[2], /card_id=\[7,8,9\]/)
   assert.equal(paramsOf(mock, 'workspace.create').length, 0)
 })
 
@@ -1268,6 +1359,7 @@ test('automatic collection picks up arrivals during the configured window and di
   fake.cards[1].push(card(7, 'second'))
   fake.events.push({ eventId: '60', data: { kind: 'card_created', project_id: 1, card_id: '7' } })
   fake.cursor = 60
+  await worker.request('fixly.refresh')
   await new Promise(resolve => setTimeout(resolve, 1150))
   const result = await worker.request('fixly.state')
   assert.equal(paramsOf(mock, 'workspace.create').length, 1)
@@ -1348,7 +1440,7 @@ test('starts every project from the old shared settings on upgrade, and new proj
   fake.projects.push({ id: 3, name: '新專案', role: 'PM', lists: [] })
   const later = await worker.request('fixly.refresh')
   assert.deepEqual(later.state.projects.find((project) => project.projectId === 3)?.settings, {
-    batch: true, collectSeconds: 60, reuseBatch: true,
+    batch: true, collectSeconds: 600, maxWaitMinutes: 60, reuseBatch: true,
     agent: 'claude',
     choices: { claude: { model: '', effort: '' }, codex: { model: '', effort: '' } },
     finish: 'comment',

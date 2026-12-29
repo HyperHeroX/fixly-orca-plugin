@@ -18,7 +18,7 @@ import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orc
 import { randomUUID } from 'node:crypto'
 import { batchPrompt } from './prompt.ts'
 import { botBrief, gitBotTarget, remoteBotTarget, handOff, findBotChat, listBots, openBotChat, priorBotWork, type BotTarget } from './bots.ts'
-import { canAssign, isMine, type ManualCard, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes } from './protocol.ts'
+import { canAssign, isMine, type ManualCard, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes, DEFAULT_COLLECT_SECONDS, DEFAULT_MAX_WAIT_MINUTES } from './protocol.ts'
 import {
   FixlyError,
   callTool,
@@ -232,6 +232,12 @@ type Launch = {
 
 /** A card waiting for a free agent slot. */
 type Queued = {
+  // Incoming events must be checked against the visible board before dispatch.
+  arrivedAt?: number
+  firstAt?: number
+  collectionId?: number
+  held?: boolean
+  urgent?: boolean
   collectUntil?: number
   projectId: number
   cardId: number
@@ -560,6 +566,12 @@ class FixlyWorker {
       if (seen.has(key)) return []
       seen.add(key)
       const queued: Queued = { projectId, cardId }
+      for (const field of ['arrivedAt','firstAt','collectionId'] as const) {
+        const n = positiveId(item[field])
+        if (n) queued[field] = n
+      }
+      if (item.held === true) queued.held = true
+      if (item.urgent === true) queued.urgent = true
       if (typeof item.collectUntil === 'number' && Number.isFinite(item.collectUntil))
         queued.collectUntil = Math.min(item.collectUntil, Date.now() + 600_000)
       const p = item.prepared
@@ -776,7 +788,7 @@ class FixlyWorker {
         await this.orca.storage.set(cursorKey(connection.origin), answer.cursor)
         if (!answer.hasMore) break
       }
-      if (changed) await this.refresh(connection)
+      if (changed || this.queue.some(q => q.held || q.arrivedAt)) await this.refresh(connection)
       for (const approval of approvals) await this.continueApproved(connection, approval)
       for (const run of Object.values(this.runs)) {
         if (run.botStatus === 'sent' && run.state === 'working' && Date.now() - run.startedAt > 10 * 60_000) {
@@ -913,6 +925,55 @@ class FixlyWorker {
     this.setConnection('error', message, this.connection.login)
   }
 
+  /** New events extend the idle deadline once, only after checking eligibility.
+   * Board collections have their own boundary and never advance an idle clock. */
+  private collect(next: Map<number, BoardCards>): void {
+    const windows = new Map<number, Queued[]>()
+    this.queue = this.queue.filter(q => {
+      const board = next.get(q.projectId)
+      if (!board) return true
+      const card = board.open.find(c => c.id === q.cardId)
+      if (!card || !canAssign({ ...card, collection: undefined })) return false
+      if (q.failure) return true
+      if (card.collection) {
+        q.held = card.collection.active
+        q.collectionId = card.collection.id
+        delete q.arrivedAt
+        delete q.collectUntil
+        return true
+      }
+      if (q.held) return true // Missing metadata does not constitute a release.
+      const settings = this.settingsFor(q.projectId)
+      if (!settings.batch || settings.bot) {
+        delete q.arrivedAt
+        return true
+      }
+      if (card.work?.urgency === 'urgent') {
+        q.urgent = true
+        delete q.arrivedAt
+        delete q.collectUntil
+      } else if (q.arrivedAt || q.collectUntil) {
+        const group = windows.get(q.projectId) ?? []
+        group.push(q)
+        windows.set(q.projectId, group)
+      }
+      return true
+    })
+    for (const [projectId, group] of windows) {
+      const settings = this.settingsFor(projectId)
+      const idle = (settings.collectSeconds ?? DEFAULT_COLLECT_SECONDS) * 1000
+      const cap = (settings.maxWaitMinutes ?? DEFAULT_MAX_WAIT_MINUTES) * 60_000
+      const last = Math.max(...group.map(q => q.arrivedAt ?? 0))
+      if (!last) continue
+      const first = Math.min(...group.map(q => q.firstAt ?? q.arrivedAt ?? (q.collectUntil! - idle)))
+      for (const q of group) {
+        q.firstAt = first
+        q.collectUntil = Math.min(last + idle, first + cap)
+        delete q.arrivedAt
+      }
+    }
+  }
+
   /** Reads project names and the open cards of every mapped project. */
   private async refresh(connection: Connection): Promise<void> {
     const answer = await listProjects(connection)
@@ -926,14 +987,9 @@ class FixlyWorker {
     }
     this.cards = next
     // A later claim, review, close or block invalidates even a parked retry.
-    const waiting = this.queue.filter(item => {
-      const board = next.get(item.projectId)
-      return !board || board.open.some(card => card.id === item.cardId && canAssign(card))
-    })
-    if (waiting.length !== this.queue.length) {
-      this.queue = waiting
-      await this.saveQueue()
-    }
+    const before = JSON.stringify(this.queue)
+    this.collect(next)
+    if (JSON.stringify(this.queue) !== before) await this.saveQueue()
     let finished = false
     // A task can finish without submitting any cards. Only board evidence is
     // authoritative for review. Preserve the first submission across returns.
@@ -1051,10 +1107,8 @@ class FixlyWorker {
         const project = this.projects.find((item) => item.id === event.projectId)?.name ?? `專案 ${event.projectId}`
         void this.notify(`Fixly 新卡片：${project}`, [event.cardKey, event.cardTitle].filter(Boolean).join(' ') || cardName(event))
         const settings = this.settingsFor(event.projectId)
-        if (settings.autoStart) {
-          const deadline = this.queue.find(item => item.projectId === event.projectId && item.collectUntil !== undefined)?.collectUntil
-          this.enqueue([{ projectId: event.projectId, cardId: event.cardId,
-            ...(settings.batch && !settings.bot ? { collectUntil: deadline ?? Date.now() + (settings.collectSeconds ?? 60) * 1000 } : {}) }])
+        if (settings.autoStart && !this.runs[runKey(event.projectId, event.cardId)]) {
+          this.enqueue([{ projectId: event.projectId, cardId: event.cardId, arrivedAt: Date.now() }])
         }
       }
     }
@@ -1244,7 +1298,7 @@ class FixlyWorker {
     if (this.projectSettings !== null) return
     const seeded: Record<string, ProjectSettings> = {}
     for (const project of this.projects) seeded[String(project.id)] = this.mapping[String(project.id)] || this.cursor
-      ? copySettings(this.config.legacy) : { ...copySettings(this.config.legacy), batch: true, collectSeconds: 60, reuseBatch: true }
+      ? copySettings(this.config.legacy) : { ...copySettings(this.config.legacy), batch: true, collectSeconds: DEFAULT_COLLECT_SECONDS, maxWaitMinutes: DEFAULT_MAX_WAIT_MINUTES, reuseBatch: true }
     this.projectSettings = seeded
     await this.orca.storage.set(settingsKey(origin), this.projectSettings)
     this.orca.log(`project settings started from the shared settings for ${this.projects.length} project(s)`)
@@ -1461,7 +1515,7 @@ class FixlyWorker {
     const board = await this.readBoard(connection, project)
     const card = board?.[manual.stage].find(c => c.id === cardId)
     if (card?.work && ['decision', 'paused', 'deletion'].includes(card.work.state)) return null
-    if (!card || card.blockedReason || card.assignee !== manual.owner || this.activeRun(projectId, cardId)) return null
+    if (!card || card.collection?.active || card.blockedReason || card.assignee !== manual.owner || this.activeRun(projectId, cardId)) return null
     return isMine(card.assignee, login) || (manual.stage === 'progress' && !card.assignee) ? card : null
   }
 
@@ -1806,8 +1860,7 @@ class FixlyWorker {
     return run
   }
 
-  // One fixed window per project. Persist the deadline so later arrivals and
-  // restarts cannot postpone dispatch indefinitely.
+  // Poll again at the earliest persisted idle or maximum-wait deadline.
   private scheduleBatch(): void {
     if (this.batchTimer) clearTimeout(this.batchTimer)
     this.batchTimer = null
@@ -1828,8 +1881,8 @@ class FixlyWorker {
     if (!settings.batch || settings.bot || settings.reuseBatch === false) return
     return Object.values(this.runs).find(run =>
       run.projectId === projectId && run.batchId && run.agent === settings.agent &&
-      run.state !== 'done' && !run.blocked && !run.parked &&
-      !['decision','paused','interrupted','blocked'].includes(run.batchState ?? ''))
+      (run.state === 'working' || run.state === 'starting') && !run.blocked && !run.parked &&
+      !['decision','paused','deletion','interrupted','blocked'].includes(run.batchState ?? ''))
   }
 
   /** Validate identity again before addressing the original process, locally or over SSH. */
@@ -1901,7 +1954,10 @@ class FixlyWorker {
       }
       remove(false)
       if (!cards.length) { await this.saveQueue(); return }
-      if (prior && (!destination?.live || !cli || prior.state === 'done')) {
+      if (prior && (!destination?.live || !cli || this.planner(projectId) !== prior ||
+          ![...board.open, ...board.progress].some(c => c.id === prior.cardId && !c.blockedReason &&
+            (!c.assignee || isMine(c.assignee, latest.login)) &&
+            ![c.work?.mode, c.work?.state].some(s => s && ['decision','paused','deletion','blocked'].includes(s))))) {
         // Keep new arrivals queued. A missing receipt or an unverified workspace
         // never authorizes a competing writer.
         void this.notify('Fixly：請核對原批次工作區', project.name)
@@ -2052,11 +2108,14 @@ class FixlyWorker {
     const notified = new Set<string>()
     while (!this.stopped && !this.authFailed) {
       const slots = this.config.maxAgents - this.activeCount()
-      const ready = this.queue.filter(q => !deferred.has(q) && !q.failure && (q.collectUntil ?? 0) <= Date.now() &&
+      const ready = this.queue.filter(q => !deferred.has(q) && !q.failure && !q.held && !q.arrivedAt &&
+        ((q.collectUntil ?? 0) <= Date.now() || !!this.planner(q.projectId)) &&
         !this.resuming.size && this.settingsFor(q.projectId).batch && !this.settingsFor(q.projectId).bot)
-      const first = ready.find(q => slots > 0 || this.planner(q.projectId))
+      const first = ready.find(q => q.urgent && (slots > 0 || this.planner(q.projectId))) ??
+        ready.find(q => slots > 0 || this.planner(q.projectId))
       if (first) {
-        const group = ready.filter(q => q.projectId === first.projectId)
+        const group = ready.filter(q => q.projectId === first.projectId && q.collectionId === first.collectionId)
+          .sort((a,b) => Number(!!b.urgent) - Number(!!a.urgent))
         for (const q of group) deferred.add(q)
         await this.dispatchBatch(group, slots, this.planner(first.projectId))
         continue
@@ -2066,6 +2125,7 @@ class FixlyWorker {
       // writer and the launch hooks for ordinary agents serialized.
       const batch: Queued[] = []
       for (const item of this.queue) {
+        if (item.held || item.arrivedAt) continue
         if (this.settingsFor(item.projectId).batch && !this.settingsFor(item.projectId).bot) continue
         if (deferred.has(item) || this.attempted.has(item) || item.failure?.automatic === false) continue
         const parallel = this.mapping[String(item.projectId)]?.kind === 'git' && this.settingsFor(item.projectId).bot
@@ -2138,7 +2198,8 @@ class FixlyWorker {
     const project = positiveId(projectId)
     if (project === null || !this.mapping[String(project)]) return this.outcome(false, '請先在「專案」分頁為這個 Fixly 專案選擇 Orca 專案。')
     const cards = (this.cards.get(project)?.open ?? []).filter(card => canAssign(card) && !this.activeRun(project, card.id))
-    const added = this.enqueue(cards.map((card) => ({ projectId: project, cardId: card.id })))
+    const added = this.enqueue(cards.map((card) => ({ projectId: project, cardId: card.id,
+      ...(card.collection ? { collectionId: card.collection.id } : {}) })))
     for (const item of this.queue) if (item.projectId === project) delete item.collectUntil
     await this.saveQueue()
     await this.drainQueue()

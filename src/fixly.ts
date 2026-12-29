@@ -242,6 +242,7 @@ export interface ProjectsAnswer {
 }
 
 export interface CardSummary {
+  collection?: { id: number; active: boolean }
   work?: import('./protocol.ts').Checkpoint
   reviewer?: string | null
   listId: number | null
@@ -302,7 +303,11 @@ export function parseCards(value: unknown): CardSummary[] {
     if (cardId === null) continue
     const created = typeof item.created === 'string' ? Date.parse(item.created) : Number.NaN
     const work = isRecord(item.work) ? item.work : null
+    const collection = item.collection
+    if (collection != null && (!isRecord(collection) || !id(collection.id) || typeof collection.active !== 'boolean'))
+      throw new FixlyError('protocol', 'Fixly 的卡片清單格式不正確。')
     cards.push({
+      ...(isRecord(collection) ? { collection: { id: Number(collection.id), active: collection.active === true } } : {}),
       ...(work ? { work: {
         ...(typeof work.scheduled === 'boolean' ? { scheduled: work.scheduled } : {}),
         ...(work.returned === true ? { returned: true } : {}),

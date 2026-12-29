@@ -93,7 +93,7 @@ export function batchPrompt(origin: string, project: number, ids: number[], capa
   finish: Finish, isolation: 'worktree' | 'folder', rules: string, mode: 'start' | 'append' | 'resume'): string {
   return [
     promptMarker(project, ids[0]) + '（批次主 Agent）',
-    mode === 'append' ? '這批是追加卡片。沿用原計畫與人力，先查重再將新卡歸組，勿重啟原工作。' :
+    mode === 'append' ? '這批是追加卡片。先按 project_id 和 card_id 查重，與原分組比對共通原因、相依順序和修改範圍。只重新分組受影響的工作，沿用原人力，缺少獨立人力才在原名額內增派。勿重啟原工作、重複認領或喚醒暫停及待決策卡。' :
       mode === 'resume' ? '原批次續辦。先檢視原分支、修改、接手者、各卡進度和證據，從第一個尚缺的步驟繼續。' :
       '先規劃全批，再依前置順序處理。你負責追蹤至逐卡送驗。',
     `限 ${origin}/mcp 的 project_id=${project}，這次交辦的 card_id=[${ids.join(',')}]。不得擴大範圍。`,

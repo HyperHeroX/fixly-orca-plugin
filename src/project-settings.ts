@@ -3,6 +3,7 @@
 // cards start by themselves. Kept in the plugin's storage per Fixly server and
 // project id; anything read back is checked again before use.
 import { validEffort, validModel, type AgentChoice, type PermissionMode } from './launch.ts'
+import { DEFAULT_MAX_WAIT_MINUTES, validWait } from './protocol.ts'
 import type { Finish } from './prompt.ts'
 import { DEFAULT_COLLECT_SECONDS, validCollectSeconds, type AgentName, type BotRoute, type ProjectSettings, type ProjectSettingsChange } from './protocol.ts'
 
@@ -15,6 +16,7 @@ export function defaultProjectSettings(): ProjectSettings {
     permissions: 'auto',
     batch: true,
     collectSeconds: DEFAULT_COLLECT_SECONDS,
+    maxWaitMinutes: DEFAULT_MAX_WAIT_MINUTES,
     reuseBatch: true,
     autoStart: true
   }
@@ -75,7 +77,11 @@ export function readSettings(value: unknown): ProjectSettings {
     // A damaged route must never fall back to launching a different agent.
     ...(value.bot !== undefined ? { bot: botRoute(value.bot) ?? { mode: 'single' as const, lead: '', members: [] } } : {}),
     batch: value.batch === true,
-    collectSeconds: validCollectSeconds(value.collectSeconds) ? value.collectSeconds : DEFAULT_COLLECT_SECONDS,
+    // Version 0.30 always wrote 60 for its default fixed interval. Upgrade
+    // that default once, and keep custom intervals and new explicit choices.
+    collectSeconds: validCollectSeconds(value.collectSeconds) && !(value.maxWaitMinutes === undefined && value.collectSeconds === 60)
+      ? value.collectSeconds : DEFAULT_COLLECT_SECONDS,
+    maxWaitMinutes: validWait(value.maxWaitMinutes) ? value.maxWaitMinutes : DEFAULT_MAX_WAIT_MINUTES,
     reuseBatch: typeof value.reuseBatch === 'boolean' ? value.reuseBatch : true,
     agent: agentName(value.agent) ?? base.agent,
     choices: { claude: readChoice(choices.claude), codex: readChoice(choices.codex) },
@@ -113,6 +119,12 @@ export function applyChange(settings: ProjectSettings, change: unknown): { ok: t
     if (typeof change.reuseBatch !== 'boolean') return { ok: false, reason: '沿用批次設定不正確。' }
     next.reuseBatch = change.reuseBatch
   }
+  if (change.maxWaitMinutes !== undefined) {
+    if (!validWait(change.maxWaitMinutes)) return { ok: false, reason: '最長等待須為 1 至 1440 分鐘的整數。' }
+    next.maxWaitMinutes = change.maxWaitMinutes
+  }
+  if ((next.collectSeconds ?? DEFAULT_COLLECT_SECONDS) > (next.maxWaitMinutes ?? DEFAULT_MAX_WAIT_MINUTES) * 60)
+    return { ok: false, reason: '最長等待不得短於閒置時間。' }
   if (change.bot === null) delete next.bot
   else if (change.bot !== undefined) {
     const route = botRoute(change.bot)

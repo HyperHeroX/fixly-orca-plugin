@@ -3,7 +3,11 @@
 export const DEFAULT_SERVER = 'https://fixly.ing'
 export const DEFAULT_POLL_MINUTES = 1
 export const MAX_POLL_MINUTES = 1440
-export const DEFAULT_COLLECT_SECONDS = 60
+export const DEFAULT_COLLECT_SECONDS = 600
+export const DEFAULT_MAX_WAIT_MINUTES = 60
+export function validWait(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 1440
+}
 export const MAX_COLLECT_SECONDS = 600
 
 export function validCollectSeconds(value: unknown): value is number {
@@ -22,6 +26,7 @@ export type RunState = 'starting' | 'working' | 'blocked' | 'waiting' | 'done'
 export type Checkpoint = { mode: string; state: string; step: string; eta: string; evidence: string; urgency: string; expected: string; scheduled?: boolean; returned?: boolean }
 
 export interface QueueCard {
+  collection?: { id: number; active: boolean }
   work?: Checkpoint
   id: number
   /** The card's number as the board shows it (`#12`, `FX-12`); null on an older Fixly. */
@@ -43,8 +48,8 @@ export interface QueueCard {
 }
 
 /** Eligibility is independent of the card's board position. */
-export function canAssign(card: Pick<QueueCard, 'work' | 'assignee' | 'blockedReason' | 'dispatched'> & { queued?: boolean }): boolean {
-  return (!card.work || card.work.state === 'unassigned') && !card.assignee && !card.blockedReason && !card.dispatched && !card.queued
+export function canAssign(card: Pick<QueueCard, 'work' | 'assignee' | 'blockedReason' | 'dispatched' | 'collection'> & { queued?: boolean }): boolean {
+  return !card.collection?.active && (!card.work || card.work.state === 'unassigned') && !card.assignee && !card.blockedReason && !card.dispatched && !card.queued
 }
 
 /** Explicit per-card actions only. Never used for bulk or automatic assignment. */
@@ -69,6 +74,7 @@ export type ProjectSettings = {
   /** A bot route takes precedence. Older projects without a choice keep per-card dispatch. */
   batch?: boolean
   collectSeconds?: number
+  maxWaitMinutes?: number
   reuseBatch?: boolean
   agent: AgentName
   /** Model and reasoning effort per agent; empty keeps the agent's own setting. */
@@ -86,6 +92,7 @@ export interface ProjectSettingsChange {
   bot?: BotRoute | null
   batch?: boolean
   collectSeconds?: number
+  maxWaitMinutes?: number
   reuseBatch?: boolean
   agent?: AgentName
   /** The model and/or effort of one agent; an empty string keeps that agent's own setting. */

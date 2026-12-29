@@ -363,6 +363,7 @@ function settingsHost(start = sampleState()) {
             if (change.bot === null) delete settings.bot
             if (change.batch !== undefined) settings.batch = change.batch
             if (change.collectSeconds !== undefined) settings.collectSeconds = change.collectSeconds
+            if (change.maxWaitMinutes !== undefined) settings.maxWaitMinutes = change.maxWaitMinutes
             if (change.reuseBatch !== undefined) settings.reuseBatch = change.reuseBatch
             if (change.agent) {
               settings.agent = change.agent
@@ -648,11 +649,17 @@ test('batch mode validates whole seconds, remembers reuse and switches back to p
   view = await mount(panel, { host })
   await view.select({ label: 'Fixly' }, 'projects')
   const mode = { label: '派工方式' }
-  const field = { label: '自動收集時間（秒）', type: 'Input' }
+  const field = { label: '閒置時間（秒）', type: 'Input' }
+  const cap = { label: '最長等待（分鐘）', type: 'Input' }
   const reuse = { label: '新卡優先通知同專案的原主 Agent' }
   assert.equal(view.valueOf(mode), 'individual')
   await view.select(mode, 'batch')
-  assert.equal(view.find(field)?.props.value, '60')
+  assert.equal(view.find(field)?.props.value, '600')
+  assert.equal(view.find(cap)?.props.value, '60')
+  await view.type(cap, '9', { replace: true, submit: true })
+  assert.equal(view.find(cap)?.props.invalid, true)
+  await view.type(cap, '40', { replace: true })
+  await view.press({ text: '套用分鐘' })
   assert.equal(view.valueOf(reuse), true)
   for (const invalid of ['0','2.5','1e2','601']) {
     await view.type(field, invalid, { replace: true, submit: true })
@@ -662,7 +669,7 @@ test('batch mode validates whole seconds, remembers reuse and switches back to p
   await view.press({ text: '套用秒數' })
   await view.toggle(reuse)
   assert.deepEqual(changes.map(row => row.change), [
-    { bot: null, batch: true }, { collectSeconds: 30 }, { reuseBatch: false }
+    { bot: null, batch: true }, { maxWaitMinutes: 40 }, { collectSeconds: 30 }, { reuseBatch: false }
   ])
   assert.equal(view.valueOf(reuse), false)
   await view.select({ label: 'Fixly' }, 'queue')

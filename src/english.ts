@@ -121,6 +121,8 @@ const messages: Record<string, string> = {
   '自動開工設定不正確。': 'Invalid auto-start setting.',
   '派工方式不正確。': 'Invalid dispatch mode.',
   '收集時間須為 1 至 600 秒的整數。': 'Enter a whole number from 1 to 600 seconds.',
+  '最長等待須為 1 至 1440 分鐘的整數。': 'Enter a whole number from 1 to 1440 minutes.',
+  '最長等待不得短於閒置時間。': 'Maximum wait must cover the idle interval.',
   '沿用批次設定不正確。': 'Invalid batch reuse setting.',
   '請先核對原批次工作區與執行狀態。': 'Check the original batch workspace and its running tasks first.',
   '原批次目前沒有可續辦的卡片。': 'No cards in the original batch are currently eligible to resume.',
