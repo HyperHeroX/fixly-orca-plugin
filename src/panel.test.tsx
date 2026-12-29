@@ -866,3 +866,12 @@ test('a startup snapshot does not ask for a new token during slow loading', asyn
   await view.post('fixly.state', sampleState())
   assert.ok(view.find({ text: '手機版按鈕太小' }))
 })
+
+test('pilot-only panels default to English, mixed projects keep the prior language', async () => {
+  const current = sampleState()
+  const pilot = {...current,projects: current.projects.map(p => ({...p, globalPilot:true}))}
+  view = await mount(panel, { host: mockHost({requests:{'fixly.state': () => pilot}}) })
+  assert.ok(view.find({role:'button',text:'繁中'}))
+  await view.post('fixly.state', current)
+  assert.ok(view.find({role:'button',text:'English'}))
+})

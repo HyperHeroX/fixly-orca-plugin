@@ -78,19 +78,24 @@ const openProject = atom<number | null>('openProject', 0, { persist: 'plugin' })
 const notice = atom<{ ok: boolean; text: string } | null>(null)
 /** The action in progress, so a second press waits for the first. */
 const busy = atom<string | null>(null)
-const language = atom('language', 'zh-TW', { persist: 'plugin' })
+const language = atom('language', '', { persist: 'plugin' })
+function panelLocale() {
+  const chosen = read(language)
+  const projects = read(state)?.projects
+  return chosen || (projects?.length && projects.every(project => project.globalPilot) ? 'en' : 'zh-TW')
+}
 const confirmAction = atom<string | null>(null)
 
 function t(zh: string, en: string): string {
-  return read(language) === 'en' ? en : zh
+  return panelLocale() !== 'zh-TW' ? en : zh
 }
 
 function diagnostic(text: string): string {
-  return read(language) === 'en' ? englishMessage(text) : text
+  return panelLocale() !== 'zh-TW' ? englishMessage(text) : text
 }
 
 function projectLabel(label: string): string {
-  if (read(language) !== 'en') return label
+  if (panelLocale() === 'zh-TW') return label
   return label.replace(/（遠端 Orca /, '（Remote Orca ').replace(/([（，])資料夾）$/, '$1Folder）')
 }
 const serverDraft = atom<string | null>(null)
@@ -580,7 +585,7 @@ function BoardRow(card: BoardProgress) {
 }
 
 function DispatchInfo(run: RunView) {
-  const time = (at: number) => new Date(at).toLocaleString(read(language) === 'en' ? 'en' : 'zh-TW')
+  const time = (at: number) => new Date(at).toLocaleString(panelLocale() !== 'zh-TW' ? 'en' : 'zh-TW')
   const origin = run.botStatus ? 'Bot' : run.batchId ? t('整批規劃', 'Batch') + ' ' + run.batchId : t('單張任務', 'Single task')
   return <Stack gap="xs">
     <Row gap="xs" align="center" wrap>
@@ -1342,9 +1347,9 @@ export default function Panel() {
         <Heading>Fixly</Heading>
         <Row gap="xs" align="center">
           <Button size="sm" variant="ghost" onPress={() => {
-            set(language, read(language) === 'en' ? 'zh-TW' : 'en')
+            set(language, panelLocale() !== 'zh-TW' ? 'zh-TW' : 'en')
             set(notice, null)
-          }}>{read(language) === 'en' ? '繁中' : 'English'}</Button>
+          }}>{panelLocale() !== 'zh-TW' ? '繁中' : 'English'}</Button>
           <IconButton icon="refresh" label={t('重新整理', 'Refresh')} disabled={Boolean(read(busy))} onPress={refresh} />
           <IconButton
             icon="settings"

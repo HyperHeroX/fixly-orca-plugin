@@ -120,6 +120,7 @@ export interface BoardProgress {
 }
 
 export interface QueueProject {
+  globalPilot?: boolean
   projectId: number
   name: string
   /** The account's role in the project, when Fixly says (`list_projects`); null otherwise. */

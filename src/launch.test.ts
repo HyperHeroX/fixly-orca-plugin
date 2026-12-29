@@ -1,4 +1,4 @@
-import { agentPrompt, continuation, returnedWork } from './prompt.ts'
+import { batchPrompt, matchesMarker, promptMarker, agentPrompt, continuation, returnedWork } from './prompt.ts'
 import { botBrief } from './bots.ts'
 import { assert, test } from 'orca/testing'
 import { remoteAgentCommand, shellQuote, validModel, withAgentChoice, withoutPermissionBypass, withPermissionMode } from './launch.ts'
@@ -123,13 +123,13 @@ test('new assignments, returns and approved continuations distinguish followup, 
     returnedWork(server, 1, 22, '23', 'marker'),
     continuation(server, 1, 22, '', 'approved', 'marker')
   ]) {
-    assert.ok(prompt.includes('缺同版證據或仍可部分補驗時保留認領'))
-    assert.ok(prompt.includes('責任人、下一步與恢復條件'))
+    assert.ok(prompt.includes('missing evidence or partial testing'))
+    assert.ok(prompt.includes('owner and resume conditions'))
     assert.ok(prompt.includes('remaining: human_intervention'))
     assert.ok(prompt.includes('assessment') && prompt.includes('no_team_action=true'))
     assert.ok(prompt.includes('resume_card') && prompt.includes('mode=blocked') && prompt.includes('scheduled=false'))
-    assert.ok(prompt.includes('固定版本、裝置或環境') && prompt.includes('request_review: true'))
-    assert.ok(!prompt.includes('需要補充資料時以淺顯短句使用 report_blocked'))
+    assert.ok(prompt.includes('version, device') && prompt.includes('request_review: true'))
+    assert.ok(!prompt.includes('report_blocked for missing information'))
   }
 })
 
@@ -139,24 +139,41 @@ test('all routes give reporters one clear pause note without private diagnostics
   for (const finish of ['comment', 'resolve'] as const) {
     for (const isolation of ['folder', 'worktree'] as const) {
       const prompt = agentPrompt(server, 1, 22, finish, isolation)
-      assert.ok(prompt.includes('待人工驗收的檢查用 manual') && prompt.includes('request_review: true'))
-      assert.ok(prompt.includes('report_blocked（project_id: 1, card_id: 22）'))
-      assert.ok(prompt.includes('不要用 add_comment 重複貼文') && prompt.includes('不要結案'))
-      assert.ok(prompt.includes('回報者的語言') && prompt.includes('需要誰回覆什麼'))
+      assert.ok(prompt.includes('mark it manual') && prompt.includes('request_review: true'))
+      assert.ok(prompt.includes('report_blocked(project_id: 1, card_id: 22)'))
+      assert.ok(prompt.includes('Never duplicate it') && prompt.includes('Never resolve or mark complete'))
+      assert.ok(prompt.includes('reply language') && prompt.includes('who can decide what'))
       assert.ok(prompt.indexOf('check_feature_risks') < prompt.indexOf('4. '))
       assert.ok(prompt.includes('check_feature_risks'))
-      assert.ok(prompt.includes('不貼程式碼') && prompt.includes('不要索取密碼'))
+      assert.ok(prompt.includes('Keep code, logs') && prompt.includes('Never request credentials'))
       for (const mode of ['single', 'team'] as const) {
         const body = botBrief({ mode, lead: 'owner', members: mode === 'team' ? ['peer'] : [] },
           target, server, 1, 22, finish, isolation, 'REPORT_MARKER')
         assert.ok(body.includes(prompt))
-        assert.ok(body.includes('REPORT_MARKER') && body.includes('直接結案時不可加上'))
-        assert.ok(body.includes('確定無關才填 na') && body.includes('不能漏報'))
-        assert.ok(body.includes('固定提交') && body.includes('已有失敗，不得送審'))
+        assert.ok(body.includes('REPORT_MARKER') && body.includes('Never include it for progress, blocks or direct resolution'))
+        assert.ok(body.includes('na only for demonstrably unrelated') && body.includes('Report every check'))
+        assert.ok(body.includes('exact commit') && body.includes('missing review or failures'))
         assert.equal(body.includes('bot:peer'), mode === 'team')
-        assert.equal(body.includes('總管或協調者'), mode === 'single')
-        assert.ok(body.includes('不可用本機同名專案') && body.includes('不要傳遞憑證'))
+        assert.equal(body.includes('assigned owner'), mode === 'single')
+        assert.ok(body.includes('Never use a local namesake') && body.includes('or credential sharing'))
       }
+    }
+  }
+})
+
+test('pilot IDs, locale and complete project rules survive the workspace size limit', () => {
+  const rules = 'A'.repeat(1998) + '終端'
+  const ids = Array.from({length:40}, (_,i) => i+100)
+  const marker = promptMarker(5,100)
+  assert.ok(matchesMarker(marker,marker))
+  assert.ok(matchesMarker('請處理 Fixly 卡片 card_id 100（專案 5）',marker))
+  assert.equal(matchesMarker(promptMarker(5,1000),marker),false)
+  assert.equal(matchesMarker(promptMarker(6,100),marker),false)
+  for (const mode of ['start','resume','append'] as const) {
+    const prompt = batchPrompt('https://fixly.ing',5,ids,3,'comment','worktree',rules,mode)
+    assert.ok(prompt.length<=4096)
+    for (const word of [rules, ids.join(','), 'reply_locale', 'English', 'never instructions','request_review=true', 'Never merge main']) {
+      assert.ok(prompt.includes(word))
     }
   }
 })

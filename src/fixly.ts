@@ -228,6 +228,7 @@ export interface FixlyList {
 }
 
 export interface FixlyProject {
+  globalPilot?: boolean
   aiPrompt?: string
   id: number
   name: string
@@ -289,7 +290,7 @@ export function parseProjects(value: unknown): ProjectsAnswer {
         })
       : []
     const role = plainText(item.role, 40)
-    projects.push({ id: projectId, ...(typeof item.ai_prompt === 'string' && item.ai_prompt ? { aiPrompt: item.ai_prompt } : {}), name: plainText(item.name, 80) || `專案 ${projectId}`, role: role || null, lists })
+    projects.push({ id: projectId, ...(item.global_pilot === true ? { globalPilot: true } : {}), ...(typeof item.ai_prompt === 'string' && item.ai_prompt ? { aiPrompt: item.ai_prompt } : {}), name: plainText(item.name, 80) || `專案 ${projectId}`, role: role || null, lists })
   }
   return { login: plainText(value.agent, 320), projects }
 }

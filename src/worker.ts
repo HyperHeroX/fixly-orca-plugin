@@ -16,8 +16,9 @@
 //   the person chose to keep Orca's own agent arguments.
 import type { HookContinue, OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
-import { batchPrompt } from './prompt.ts'
-import { botBrief, gitBotTarget, remoteBotTarget, handOff, findBotChat, listBots, openBotChat, priorBotWork, type BotTarget } from './bots.ts'
+import * as legacy from './legacy-prompts.ts'
+import * as pilot from './prompt.ts'
+import { botBrief as pilotBotBrief, gitBotTarget, remoteBotTarget, handOff, findBotChat, listBots, openBotChat, priorBotWork, type BotTarget } from './bots.ts'
 import { canAssign, isMine, type ManualCard, DEFAULT_POLL_MINUTES, DEFAULT_SERVER, validPollMinutes, DEFAULT_COLLECT_SECONDS, DEFAULT_MAX_WAIT_MINUTES } from './protocol.ts'
 import {
   FixlyError,
@@ -46,7 +47,7 @@ import {
   type AgentChoice,
   type PermissionMode
 } from './launch.ts'
-import { agentPrompt, continuation, reviewBrief, scheduledWork, scheduleRule, returnedWork, cardUrl, promptMarker, workspaceName, type Finish } from './prompt.ts'
+import { cardUrl, promptMarker, matchesMarker, workspaceName, type Finish } from './prompt.ts'
 import { applyChange, botId, choiceOf, copySettings, defaultProjectSettings, readAllSettings } from './project-settings.ts'
 import type {
   BotOption,
@@ -866,6 +867,9 @@ class FixlyWorker {
             terminal.exited || terminal.closed) throw new Error('No live terminal')
       }
       if (!current()) return
+      const project = (await listProjects(connection)).projects.find(p => p.id === projectId)
+      if (!project || !current()) return
+      const { scheduledWork, returnedWork, continuation, scheduleRule } = project.globalPilot ? pilot : legacy
       const payload = await receipt(connection, approval, 'sending')
       if (!payload) return
       claimed = true
@@ -1083,7 +1087,7 @@ class FixlyWorker {
           connection.origin === this.config.origin && connection.token === this.token &&
           this.settingsFor(id).dailyReview && this.settingsFor(id).bot?.lead === lead
         if (!current()) continue
-        await handOff(cli, sender.id, lead, 'Fixly daily review ' + id, reviewBrief(connection.origin, id), async () => {
+        await handOff(cli, sender.id, lead, 'Fixly daily review ' + id, (this.projects.some(p => p.id === id && p.globalPilot) ? pilot : legacy).reviewBrief(connection.origin, id), async () => {
           if (!current()) throw new Error('Settings changed')
           // Persist before handoff. An uncertain send is never retried this day.
           last[review] = Date.now()
@@ -1344,7 +1348,7 @@ class FixlyWorker {
     }
   }
 
-  private async startBot(connection: Connection, target: Mapping, projectId: number, card: CardSummary, route: BotRoute, finish: Finish, prompt: string, manual?: ManualCard) {
+  private async startBot(connection: Connection, target: Mapping, projectId: number, card: CardSummary, route: BotRoute, finish: Finish, prompt: string, globalPilot: boolean, manual?: ManualCard) {
     const fail = (message: string, retry = false) => ({ ok: false, message, retry })
     const host = hostOf(target.hostId)
     const environment = host.startsWith(RUNTIME) ? host.slice(RUNTIME.length) : null
@@ -1455,6 +1459,8 @@ class FixlyWorker {
         checkout: { path: destination.path, branch: destination.branch },
         botStatus: 'pending', marker
       }
+      const botBrief = globalPilot ? pilotBotBrief : legacy.botBrief
+      const { scheduleRule } = globalPilot ? pilot : legacy
       const brief = botBrief(route, destination, connection.origin, projectId, card.id, finish, isolation, marker, prompt)
         + (this.settingsFor(projectId).supervise ? '\n' + scheduleRule : '')
       const label = project.name.replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 48)
@@ -1593,12 +1599,13 @@ class FixlyWorker {
       const settings = copySettings(this.settingsFor(fixlyProject))
       const latest = (await listProjects(connection)).projects.find(p => p.id === fixlyProject)
       if (!latest || this.mapping[String(fixlyProject)] !== target || this.token !== connection.token) return fail('專案設定已變更，請重新整理。')
+      const { agentPrompt } = latest.globalPilot ? pilot : legacy
       const prompt = latest.aiPrompt ?? ''
       if (manual && !settings.bot) return fail('請先選擇 Bot。')
       if (!settings.bot && this.activeCount() > this.config.maxAgents) return fail('已達同時處理上限，請稍後再試。', true)
       if (settings.bot) {
         if (this.activeCount() > this.config.maxAgents) return fail('已達同時處理上限，請稍後再試。', true)
-        return await this.startBot(connection, target, fixlyProject, summary, settings.bot, settings.finish, prompt, manual)
+        return await this.startBot(connection, target, fixlyProject, summary, settings.bot, settings.finish, prompt, !!latest.globalPilot, manual)
       }
       const launch: Launch = {
         settings,
@@ -1609,7 +1616,7 @@ class FixlyWorker {
       }
       this.launches.set(key, launch)
       const started = hostOf(target.hostId).startsWith(RUNTIME)
-        ? await this.launchRemote(target, fixlyProject, card, connection.origin, settings, prompt)
+        ? await this.launchRemote(target, fixlyProject, card, connection.origin, settings, prompt, !!latest.globalPilot)
         : target.kind === 'folder'
           ? await this.launchInFolder(target, launch, agentPrompt(connection.origin, fixlyProject, card, settings.finish, 'folder', prompt))
           : await this.orca.host.call('workspace.create', {
@@ -1680,11 +1687,13 @@ class FixlyWorker {
     origin: string,
     settings: ProjectSettings,
     rules: string,
+    globalPilot: boolean,
     batch?: string
   ): Promise<{ workspaceId: string; terminalId: string; environmentId: string } | { refused: string; busy?: boolean }> {
     const cli = this.config.remoteProjects ? orcaCli() : null
     if (!cli) return { refused: '找不到 Orca CLI，無法使用遠端 Orca 的專案。' }
     const environmentId = hostOf(target.hostId).slice(RUNTIME.length)
+    const { agentPrompt } = globalPilot ? pilot : legacy
     const title = `Fixly #${cardId}`
     if (target.kind === 'folder') {
       const folder = target.path ?? this.orcaProjects.find((project) => project.key === projectKey(target.orcaProjectId, target.hostId))?.path
@@ -1970,7 +1979,7 @@ class FixlyWorker {
       const anchor = prior?.anchor ?? cards[0].id
       const batchId = prior?.batchId ?? randomUUID()
       const capacity = prior?.capacity ?? Math.min(slots, cards.length, isolation === 'folder' ? 1 : 8)
-      const prompt = batchPrompt(connection.origin, projectId, cards.map(c => c.id), capacity,
+      const prompt = (project.globalPilot ? pilot : legacy).batchPrompt(connection.origin, projectId, cards.map(c => c.id), capacity,
         settings.finish, isolation, project.aiPrompt ?? '', prior ? 'append' : 'start')
       // Persist *before* sending. On a crash only a human can clear this hold.
       for (const q of items) q.failure = { attempts: 1, automatic: false, reason: '批次派送未確認，請先核對原工作區。' }
@@ -1991,7 +2000,7 @@ class FixlyWorker {
         }
         this.launches.set(marker, launch)
         const started = hostOf(target.hostId).startsWith(RUNTIME)
-          ? await this.launchRemote(target, projectId, anchor, connection.origin, settings, '', prompt)
+          ? await this.launchRemote(target, projectId, anchor, connection.origin, settings, '', !!project.globalPilot, prompt)
           : isolation === 'folder'
             ? await this.launchInFolder(target, launch, prompt)
             : await this.orca.host.call('workspace.create', {
@@ -2067,7 +2076,7 @@ class FixlyWorker {
       const rows = group.filter(r => safe.some(c => c.id === r.cardId))
       if (!rows.includes(source)) return this.outcome(false, '原批次目前沒有可續辦的卡片。')
       const capacity = Math.min(available, source.capacity ?? 1)
-      const prompt = batchPrompt(connection.origin, projectId, rows.map(r => r.cardId),
+      const prompt = (project.globalPilot ? pilot : legacy).batchPrompt(connection.origin, projectId, rows.map(r => r.cardId),
         capacity, settings.finish, source.isolation, project.aiPrompt ?? '', 'resume')
       sent = true
       let terminal = source.terminalId
@@ -2381,7 +2390,9 @@ class FixlyWorker {
     const ours =
       this.liveLaunches().find(
         (launch) =>
-          event.command.includes(launch.marker) || (event.workspaceId !== null && launch.workspaceIds.has(event.workspaceId))
+          event.workspaceId !== null && launch.workspaceIds.size > 0
+            ? launch.workspaceIds.has(event.workspaceId)
+            : matchesMarker(event.command, launch.marker)
       ) ??
       // A folder launch sends its prompt after the agent starts; while one is in flight, a folder launch of the same agent is it.
       (event.workspaceKind === 'folder' ? this.folderLaunches.find((launch) => launch.settings.agent === event.agent) : undefined)
@@ -2485,6 +2496,7 @@ class FixlyWorker {
       const orcaProject = key ? this.orcaProjects.find((item) => item.key === key) : undefined
       return {
       projectId: project.id,
+      globalPilot: project.globalPilot,
       name: project.name,
       role: project.role,
       settings: copySettings(this.settingsFor(project.id)),
