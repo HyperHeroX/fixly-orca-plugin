@@ -38,6 +38,7 @@ interface FakeFixly {
   cards: Record<number, unknown[]>
   events: unknown[]
   cursor: number
+  denyCards?: boolean
   refuse: boolean
   seen: Request[]
 }
@@ -115,6 +116,7 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
     if (body.params.name === 'get_card') return sse(body.id, tool(fake.report ?? 'No report'))
     if (body.params.name === 'list_projects') return sse(body.id, tool({ agent: 'agent@example.com', projects: fake.projects }))
     if (body.params.name === 'list_cards') {
+      if (fake.denyCards) return new Response('{}', { status: 403 })
       assert.equal(body.params.arguments.unclaimed_only, false)
       assert.equal(body.params.arguments.include_resolved, false)
       return sse(body.id, tool({ cards: fake.cards[body.params.arguments.project_id] ?? [] }))
@@ -832,7 +834,8 @@ test('lists projects on a remote Orca and starts there with its own agent comman
   cli.terminals.set(handle, false)
   const done = await worker.request('fixly.refresh')
   assert.equal(done.state.runs[0].state, 'done')
-  assert.ok(paramsOf(mock, 'notifications.show').some((call) => call.title === 'Fixly：agent 已完成'))
+  assert.equal(done.state.runs[0].delivery, 'pending')
+  assert.ok(paramsOf(mock, 'notifications.show').some((call) => call.title === 'Fixly：Agent 已停止，請核對卡片交付狀態'))
 
   const opened = await worker.request('fixly.openWorkspace', { projectId: 1, cardId: 4 })
   assert.equal(opened.ok, true)
@@ -1259,12 +1262,18 @@ test('batch dispatch keeps project boundaries and review, hold, interruption and
   const ready = snapshot.runs.find(r => r.cardId === 4)!
   assert.ok(ready.submittedAt)
   assert.equal(ready.batchState, 'review')
+  assert.equal(ready.delivery, 'review')
+  assert.equal(snapshot.runs.find(r => r.cardId === 6)?.delivery, 'pending')
   assert.equal(snapshot.runs.find(r => r.cardId === 6)?.batchState, 'decision')
   fake.cards[1][0] = { ...card(4, 'returned'), assignee: 'agent@example.com', work: { state: 'recheck', returned: true } }
   const returned = (await worker.request('fixly.refresh')).state.runs.find(r => r.cardId === 4)!
   assert.ok(returned.returned)
   assert.equal(returned.submittedAt, ready.submittedAt)
   assert.equal(returned.batchState, 'interrupted')
+  assert.equal(returned.delivery, 'pending')
+  fake.cards[1] = []
+  const hidden = (await worker.request('fixly.refresh')).state
+  assert.equal(hidden.runs.find(r => r.cardId === 4)?.delivery, 'unknown')
   assert.equal(paramsOf(mock, 'workspace.create').length, 2)
 })
 
@@ -2168,16 +2177,41 @@ test('scheduled checkpoints require opt-in, matching claim and checkout, then re
   assert.ok((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok)
   const body = (i: number) => cli.sent[i][cli.sent[i].indexOf('--body') + 1]
   const marker = body(0).match(/<!-- fixly-report-[a-f0-9-]+ -->/)![0]
-  fake.cards[1] = [{ ...card(4,'SECRET'), assignee: 'agent@example.com', work: { state: 'due', next_step: 'UNTRUSTED' } }]
+  fake.projects[0] = { id: 1, global_pilot: true, name: 'Fixly Web', lists: [{ id: 2, stage: 'doing', name: 'Progress' }] }
+  const due = { ...card(4, 'SECRET'), list_id: 2, assignee: 'agent@example.com',
+    work: { id: '9', mode: 'team_followup', scheduled: true, state: 'due', next_step: 'UNTRUSTED' } }
+  fake.cards[1] = [due]
   fake.events.push({ data: { kind: 'card_claimed', project_id: 1, card_id: '4', actor: 'agent@example.com' } })
   fake.followups = [{ id: '9', projectId: 1, cardId: 4, marker }]
   await worker.request('fixly.refresh')
   assert.equal(cli.sent.length, 1)
   cli.control.wrongBranch = true
-  await worker.request('fixly.projectSettings', { projectId: 1, change: { supervise: true } })
+  const enable = { projectId: 1, change: { supervise: true } }
+  const project = fake.projects.shift()
+  const denied = await worker.request('fixly.projectSettings', enable)
+  assert.equal(denied.ok, false)
+  assert.ok(!denied.state.projects[0].settings.supervise)
+  fake.projects.unshift(project)
+  fake.denyCards = true
+  const unreadable = await worker.request('fixly.projectSettings', enable)
+  assert.equal(unreadable.ok, false)
+  assert.ok(!unreadable.state.projects[0].settings.supervise)
+  fake.denyCards = false
+  const offset = fake.seen.length
+  const enabled = await worker.request('fixly.projectSettings', enable)
+  assert.ok(enabled.ok && enabled.message?.includes('unverified'))
+  assert.deepEqual(fake.seen.slice(offset).map(r => r.name), ['list_projects', 'list_cards'])
   await worker.request('fixly.refresh')
   assert.equal(fake.received?.length ?? 0, 0)
   cli.control.wrongBranch = false
+  for (const mismatch of [{ ...due, assignee: 'someone@example.com' }, { ...due, work: { ...due.work, id: '10' } },
+    { ...due, work: { ...due.work, scheduled: false } }, { ...due, work: { ...due.work, state: 'paused' } }]) {
+    fake.cards[1] = [mismatch]
+    await worker.request('fixly.refresh')
+    assert.equal(fake.received?.length ?? 0, 0)
+    assert.equal(cli.sent.length, 1)
+  }
+  fake.cards[1] = [due]
   await worker.request('fixly.refresh')
   await worker.request('fixly.refresh')
   assert.equal(cli.sent.length, 2)

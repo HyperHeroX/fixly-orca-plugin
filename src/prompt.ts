@@ -36,14 +36,14 @@ export function projectRules(prompt: string, approval?: string): string {
 
 export function reviewBrief(origin: string, projectId: number) {
   return [
-    `Read-only review. Only list_cards and get_card(read_only=true) at ${origin}/mcp for project_id=${projectId}. Stop if uncertain. No workspace reads, commands, writes, messages or delegation.`,
+    `Read-only review. Verify access with list_projects, then only list_cards and get_card(read_only=true) at ${origin}/mcp for project_id=${projectId}. Stop if uncertain. No workspace reads, commands, writes, messages or delegation.`,
     contract,
     'Start with list_cards(followup_only=true), then page through all open cards via next_offset. Group by work.state, including unclaimed, missing plans, active, follow-up, review, decision and paused. Never infer progress from lane names or counts.',
     'Check urgency, expected dates, missing, stalled, overdue, verify, due, recheck and unscheduled team_followup. Verify latest replies, commits and evidence. Return exceptions here only with card number, owner, evidence, gaps, stale blocks, team actions and next checkpoint. Never resume, unblock or pass checks.'
   ].join('\n')
 }
 
-export const scheduleRule = 'Scheduled follow-up enabled. Only for actionable team work after a safe handoff with no competing writer, use report_progress mode=team_followup with eta 15 minutes to 7 days ahead and marker set to the complete final HTML marker supplied here. Verify scheduled=true on readback. Wait for the original chat. Never schedule idle loops or bypass approval or pauses.'
+export const scheduleRule = 'Scheduled follow-up enabled. Only for actionable team work after a safe handoff with no competing writer, use report_progress mode=team_followup with eta 15 minutes to 7 days ahead and marker set to the complete final HTML marker supplied here. Verify scheduled=true on readback. Wait for the original chat. For external schedules probe list_projects and target list_cards in the actual scheduled runtime and identity first. If untested or failed report gap, owner and checkpoint. Never promise a wake-up. Never schedule idle loops or bypass approval or pauses.'
 
 const reportRules = [
   contract,
@@ -51,6 +51,7 @@ const reportRules = [
   'On claim, handoff and stop use report_progress(mode,evidence,next_step,eta) with working, team_followup, decision or paused. Omit marker unless scheduling enabled. scheduled=false gives no wakeup. Keep ownership during queues, quota limits, missing evidence or partial testing. Record gaps, owner and resume conditions.',
   'If supported send unique request_id with fresh expected_revision. Retry identical inputs only. Read back writes and uncertain responses. Never resubmit pending review.',
   'Only for unavoidable human intervention with no team action left use report_blocked with remaining: human_intervention, reason, assessment(scope,completed,owner,resume_when,evidence_recorded=true,no_team_action=true). Supplement via mode=blocked, checks and block_id. Only original MCP owner may resume_card after verifying clearance with latest block_id, reason, evidence and next_step.',
+  'Before stopping, get_card(read_only=true) per card. Verify review or resolution. Progress and comments do not count. For unfinished work list reason, owner, next step and verified schedule. Report advice even without checks.',
   'Before submission verify owner, state and child confirmations. preflight_card twice for IDs then draft. Retain claim, read and risk IDs. Map examples are candidates. Report every check with version, environment and evidence. Use pass, fail, na only for demonstrably unrelated cases, adopted or skipped with reasons for advice. Never pass untested work.',
   'Do not submit incomplete work, unclear criteria, missing review or failures. After all team tests pass, if only device or customer-only verification remains, mark it manual with reason, version, device, steps, expected result and risks. Use add_comment with request_review: true even in resolve mode.'
 ].join('\\n')
@@ -62,7 +63,7 @@ function handoffRules(projectId: number, cardId: number): string {
 export function scheduledWork(origin: string, projectId: number, cardId: number, checkpoint: string, marker: string) {
   return [
     'One scheduled follow-up in the original Bot chat, worktree and branch only for ' + cardUrl(origin, projectId, cardId),
-    'Use the original Fixly MCP get_card to verify checkpoint id=' + checkpoint + ', delivery sending or sent, current ownership and active work. Verify latest comments, permissions, branch and sole writer. Stop on mismatch, pause, required approval or uncertainty.',
+    'Probe list_projects and list_cards for this project in the actual scheduled runtime, then use the original Fixly MCP get_card(read_only=true) to verify checkpoint id=' + checkpoint + ', delivery sending or sent, current ownership and active work. Verify latest comments, permissions, branch and sole writer. Stop on mismatch, pause, required approval or uncertainty.',
     'Only fix and test in scope. No prior single-use approval, push, merge or deployment. Fix and retest failures. Record gaps and owner.',
     handoffRules(projectId, cardId), scheduleRule,
     'When ready use add_comment with request_review=true and the following marker on a separate line in the review summary only.', marker
@@ -96,9 +97,9 @@ export function workspaceBrief(full: string, scope: string, rules: string): stri
   if (full.length <= 4096) return full
   const compact = [
     scope, contract,
-    'Use Fixly Skills. Verify sole writer and earlier dispatch. Skip contested, blocked, paused, decision, review, closed and unmet dependencies. Plan by dependencies and shared cause. Only lead operates Fixly.',
-    'Per card list_cards, get_card(read_only=true), claim_card, get_card, read attachments, check_feature_risks. Retain all IDs. If supported use request_id and expected_revision. Read back before retry. Use report_progress with evidence, owner, next_step and eta. Only report_blocked if no team action remains and human intervention is required.',
-    'Verify work and review. preflight_card twice for IDs and draft. Check child confirmations. Evidence per ID, version, environment, adopted or skipped reasons. Never pass untested work. No submission on failure. Device-only manual or designated reviewer requires add_comment(request_review=true). Read back status.',
+    'Use Fixly Skills. Check sole writer and prior dispatch. Skip contested, blocked, paused, decision, review, closed or unmet dependencies. Group by cause. Lead alone operates Fixly.',
+    'Per card list_cards, get_card(read_only=true), claim_card, get_card, read attachments, check_feature_risks. Retain all IDs. If supported use request_id and expected_revision. Read back before retry. Use report_progress with evidence, owner, next_step and eta. report_blocked only if humans alone can unblock.',
+    'Verify review, child confirmations and preflight_card IDs then draft. Give version, environment, evidence per ID and adopted/skipped reasons even without checks. Never pass untested or submit failures. Team passed: device/customer-only manual or designated reviewer needs add_comment(request_review=true). Verify review or closure per card, else list gaps, owner, plan and verified schedule.',
     projectRules(rules)
   ].join('\\n')
   if (compact.length > 4096) throw new Error('Fixly instructions exceed the workspace limit. Shorten project instructions.')

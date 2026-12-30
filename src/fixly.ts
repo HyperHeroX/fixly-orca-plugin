@@ -310,6 +310,8 @@ export function parseCards(value: unknown): CardSummary[] {
     cards.push({
       ...(isRecord(collection) ? { collection: { id: Number(collection.id), active: collection.active === true } } : {}),
       ...(work ? { work: {
+        ...(isRecord(work.context) && work.context.reason ? { reason: plainText(work.context.reason, 240) } : {}),
+        ...(typeof work.id === 'string' && /^[1-9][0-9]*$/.test(work.id) ? { id: work.id } : {}),
         ...(typeof work.scheduled === 'boolean' ? { scheduled: work.scheduled } : {}),
         ...(work.returned === true ? { returned: true } : {}),
         mode: plainText(work.mode, 32), state: plainText(work.state, 32), step: plainText(work.next_step, 240),

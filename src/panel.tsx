@@ -547,11 +547,12 @@ function WorkInfo(work: BoardProgress['work']) {
   const eta = Date.parse(work.eta)
   return <Stack gap="xs">
     <Text size="sm">{[workLabel(work.state, work.returned), work.urgency, work.expected].filter(Boolean).join(' · ')}</Text>
+    {work.reason ? <Text size="sm">{t('原因 ', 'Reason ') + work.reason}</Text> : null}
     {work.step ? <Text size="sm">{t('下一步 ', 'Next ') + work.step}</Text> : null}
     {work.evidence ? <Text muted size="xs">{work.evidence}</Text> : null}
     {Number.isFinite(eta) ? <Text muted size="xs">{t('約定回報 ', 'Checkpoint ') + new Date(eta).toLocaleString()}</Text> : null}
-    {work.mode === 'team_followup' && typeof work.scheduled === 'boolean'
-      ? <Text muted size="xs">{work.scheduled ? t('已排程提醒', 'Reminder scheduled') : t('無待送提醒，請核對續辦狀態', 'No pending reminder, verify follow-up')}</Text> : null}
+    {work.mode === 'team_followup'
+      ? <Text muted size="xs">{work.scheduled ? t('提醒待送，尚未確認喚醒', 'Reminder pending, wake-up unverified') : t('未確認有待送提醒，請核對續辦狀態', 'No verified pending reminder, check follow-up')}</Text> : null}
   </Stack>
 }
 
@@ -633,6 +634,8 @@ function RunRow(run: RunView, board?: BoardProgress) {
   const batchLabel = run.batchId && run.batchState ? workLabel(run.batchState, run.returned) : ''
   const label = (board ? board.blockedReason : run.blocked)
     ? { text: t('無法處理', 'Blocked'), tone: 'danger' as const }
+    : run.state === 'done' && run.delivery === 'unknown' ? { text: t('交付待核對', 'Delivery unverified'), tone: 'warning' as const }
+    : run.state === 'done' && run.delivery === 'pending' && !batchLabel ? { text: t('任務已停止，尚未送驗', 'Agent stopped before review'), tone: 'warning' as const }
     : batchLabel ? { text: batchLabel, tone: run.batchState === 'resolved' ? 'success' as const : run.batchState === 'interrupted' ? 'warning' as const : 'accent' as const }
     : run.botStatus ? { text: botLabels[run.botStatus], tone: run.botStatus === 'stopped' || run.botStatus === 'unknown' ? 'warning' as const : runLabels()[run.state].tone }
     : unclaimed && run.state === 'working'

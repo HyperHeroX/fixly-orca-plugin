@@ -23,7 +23,7 @@ export type ConnectionState = 'unconfigured' | 'checking' | 'ok' | 'error'
 /** Orca's own status names, plus `starting` before the agent reports any. */
 export type RunState = 'starting' | 'working' | 'blocked' | 'waiting' | 'done'
 
-export type Checkpoint = { mode: string; state: string; step: string; eta: string; evidence: string; urgency: string; expected: string; scheduled?: boolean; returned?: boolean }
+export type Checkpoint = { id?: string; reason?: string; mode: string; state: string; step: string; eta: string; evidence: string; urgency: string; expected: string; scheduled?: boolean; returned?: boolean }
 
 export interface QueueCard {
   collection?: { id: number; active: boolean }
@@ -138,6 +138,7 @@ export interface QueueProject {
 export type Isolation = 'worktree' | 'folder'
 
 export interface RunView {
+  delivery?: 'review' | 'resolved' | 'pending' | 'unknown'
   batchId?: string
   batchState?: string
   returned?: boolean

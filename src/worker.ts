@@ -171,6 +171,7 @@ function choiceLabel(choice: AgentChoice): string {
 }
 
 type Run = {
+  resolved?: true
   batchId?: string
   batchLogin?: string
   anchor?: number
@@ -620,6 +621,7 @@ class FixlyWorker {
           capacity: Math.min(8, positiveId(entry.capacity) ?? 1),
           ...(typeof entry.batchState === 'string' ? { batchState: plainText(entry.batchState, 48) } : {})
         } : {}),
+        ...(entry.resolved === true ? { resolved: true as const } : {}),
         ...(entry.returned === true ? { returned: true } : {}),
         ...(typeof entry.submittedAt === 'number' ? { submittedAt: entry.submittedAt } : {}),
         ...(typeof entry.finishedAt === 'number' ? { finishedAt: entry.finishedAt } : {}),
@@ -867,8 +869,21 @@ class FixlyWorker {
             terminal.exited || terminal.closed) throw new Error('No live terminal')
       }
       if (!current()) return
-      const project = (await listProjects(connection)).projects.find(p => p.id === projectId)
-      if (!project || !current()) return
+      const { projects, login } = await listProjects(connection)
+      const project = projects.find(p => p.id === projectId)
+      if (!current()) return
+      if (approval.followup && (!project || !login || login !== this.connection.login)) throw new Error('Project access changed')
+      if (!project) return
+      if (approval.followup) {
+        // Probe again in the scheduler before consuming the one-shot receipt.
+        const board = await this.readBoard(connection, project)
+        if (!current()) return
+        const card = board?.progress.find(item => item.id === cardId)
+        if (!card || card.blockedReason || !isMine(card.assignee, login) || card.work?.id !== approval.id ||
+            card.work.mode !== 'team_followup' || card.work.state !== 'due' || !card.work.scheduled) {
+          throw new Error('Scheduled checkpoint no longer eligible')
+        }
+      }
       const { scheduledWork, returnedWork, continuation, scheduleRule } = project.globalPilot ? pilot : legacy
       const payload = await receipt(connection, approval, 'sending')
       if (!payload) return
@@ -908,7 +923,9 @@ class FixlyWorker {
         run.state = 'waiting'
         await this.saveRuns()
       }
-      void this.notify('Fixly：請確認原對話與核准狀態', cardName(run))
+      void this.notify(approval.followup && !claimed
+        ? 'Fixly：未通過續辦查核，請核對專案、卡片與原工作區'
+        : 'Fixly：請確認原對話與核准狀態', cardName(run))
     } finally {
       this.starting.delete(key)
       if (claimed) await receipt(connection, approval, delivered ? 'sent' : 'unknown')
@@ -998,6 +1015,13 @@ class FixlyWorker {
     // A task can finish without submitting any cards. Only board evidence is
     // authoritative for review. Preserve the first submission across returns.
     for (const [project, board] of next) {
+      for (const c of [...board.open, ...board.progress, ...board.review]) {
+        const prior = this.runs[runKey(project, c.id)]
+        if (prior?.resolved) {
+          delete prior.resolved
+          finished = true
+        }
+      }
       for (const c of [...board.open, ...board.progress]) {
         const run = this.runs[runKey(project, c.id)]
         if (!run) continue
@@ -1127,6 +1151,7 @@ class FixlyWorker {
     if (!run.key && event.cardKey) run.key = event.cardKey
     const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
     if (event.kind === 'card_resolved') {
+      run.resolved = true
       if (run.botStatus) run.botStatus = 'closed'
       if (run.batchId) run.batchState = 'resolved'
       run.finishedAt ??= Date.now()
@@ -1314,6 +1339,7 @@ class FixlyWorker {
     const id = positiveId(projectId)
     if (!origin || id === null) return this.outcome(false, '請先完成連線設定。')
     if (!this.projects.some((project) => project.id === id)) return this.outcome(false, '找不到這個 Fixly 專案。')
+    const previousSettings = JSON.stringify(this.settingsFor(id))
     const result = applyChange(this.settingsFor(id), change)
     if (!result.ok) return this.outcome(false, result.reason)
     const bot = result.settings.bot
@@ -1325,6 +1351,27 @@ class FixlyWorker {
         return this.outcome(false, '選定的 Bot 已暫停或不存在，請重新選擇。')
       }
     }
+    let probeMessage: string | null = null
+    if (isRecord(change) && (change.supervise === true || change.dailyReview === true)) {
+      const connection = this.connectionInfo()
+      const target = this.mapping[String(id)]
+      const pilot = this.projects.some(p => p.id === id && p.globalPilot)
+      const failed = () => this.outcome(false, pilot
+        ? 'Schedule unchanged. The plugin could not verify the mapped Fixly project and its cards. Check access and retry.'
+        : '排程設定未變更。外掛無法核對對應的 Fixly 專案與卡片，請確認存取權限後重試。')
+      if (!connection || !target) return failed()
+      try {
+        const { projects, login } = await listProjects(connection)
+        const project = projects.find(p => p.id === id)
+        if (!project || !login || login !== this.connection.login || !await this.readBoard(connection, project) ||
+            this.mapping[String(id)] !== target || previousSettings !== JSON.stringify(this.settingsFor(id))) return failed()
+      } catch {
+        return failed()
+      }
+      probeMessage = pilot
+        ? 'Plugin read the project and card list. Bot access and wake-up are unverified.'
+        : '外掛已實讀專案與卡片清單。尚未驗證 Bot 權限及實際喚醒。'
+    }
     if (origin !== this.config.origin) return this.outcome(false, '請先完成連線設定。')
     if (JSON.stringify(this.settingsFor(id).bot) !== JSON.stringify(bot) || !!result.settings.batch !== !!this.settingsFor(id).batch || !result.settings.autoStart && this.settingsFor(id).autoStart) {
       // Waiting cards stay visible for manual assignment after a route change.
@@ -1334,7 +1381,7 @@ class FixlyWorker {
     this.projectSettings = { ...(this.projectSettings ?? {}), [String(id)]: result.settings }
     await this.orca.storage.set(settingsKey(origin), this.projectSettings)
     this.publish()
-    return this.outcome(true, null)
+    return this.outcome(true, probeMessage)
   }
 
   private async refreshBots(): Promise<boolean> {
@@ -1728,6 +1775,7 @@ class FixlyWorker {
     const open = Object.values(this.runs).filter((run) => run.remote && run.state !== 'done' && run.terminalId)
     const cli = open.length > 0 && this.config.remoteProjects ? orcaCli() : null
     if (!cli) return
+    let ended = false
     let changed = false
     const byEnvironment = new Map<string, Run[]>()
     for (const run of open) byEnvironment.set(run.remote!.environmentId, [...(byEnvironment.get(run.remote!.environmentId) ?? []), run])
@@ -1743,17 +1791,20 @@ class FixlyWorker {
         if (next === run.state) continue
         run.state = next
         if (next === 'done') {
+          ended = true
           run.finishedAt ??= Date.now()
           if (run.batchId) run.batchState = 'interrupted'
         }
         changed = true
         if (run.batchId) continue
         const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
-        if (next === 'done') void this.notify('Fixly：agent 已完成', label)
+        if (next === 'done') void this.notify('Fixly：Agent 已停止，請核對卡片交付狀態', label)
         if (next === 'blocked' || next === 'waiting') void this.notify('Fixly：agent 需要你回應', label)
       }
     }
     if (changed) await this.saveRuns()
+    const connection = this.connectionInfo()
+    if (ended && connection) await this.refresh(connection)
   }
 
   /**
@@ -2455,9 +2506,12 @@ class FixlyWorker {
     await this.saveRuns()
     this.publish()
     const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
-    if (payload.state === 'done') void this.notify('Fixly：agent 已完成', label)
+    if (payload.state === 'done') void this.notify('Fixly：Agent 已停止，請核對卡片交付狀態', label)
     if (payload.state === 'blocked' || payload.state === 'waiting') void this.notify('Fixly：agent 需要你回應', label)
-    if (payload.state === 'done') void this.drainQueue()
+    if (payload.state === 'done') {
+      this.needsRefresh = true
+      await this.cycle()
+    }
   }
 
   // ---- Output --------------------------------------------------------------
@@ -2532,6 +2586,10 @@ class FixlyWorker {
         projectId: run.projectId,
         cardId: run.cardId,
         key: run.key ?? listed?.key ?? null,
+        // Terminal completion is not delivery. Absence can mean loss of access.
+        delivery: this.connection.state !== 'ok' || !board ? 'unknown'
+          : listed ? 'pending' : board.review.some(c => c.id === run.cardId) ? 'review'
+          : run.resolved ? 'resolved' : 'unknown',
         ...(run.batchId ? { batchId: run.batchId, batchState: run.batchState ?? listed?.work?.state ?? 'unassigned' } : {}),
         ...(run.submittedAt ? { submittedAt: run.submittedAt } : {}),
         ...(run.finishedAt ? { finishedAt: run.finishedAt } : {}),
