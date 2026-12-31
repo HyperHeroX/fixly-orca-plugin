@@ -81,7 +81,7 @@ function codexAutoArgs(args: string): string {
 }
 
 /** A launch Orca is about to run, with bypass flags removed and the chosen mode set. */
-export function withPermissionMode(command: string, agent: string, mode: 'auto' | 'manual'): string {
+export function withPermissionMode(command: string, agent: string, mode: 'auto' | 'manual', orcaMcpOnly = false): string {
   const program = programOf(command)
   // The program being started decides the flags; Orca's agent name is the fallback.
   const name = program?.name === 'claude' || program?.name === 'codex' ? program.name : agent
@@ -93,7 +93,9 @@ export function withPermissionMode(command: string, agent: string, mode: 'auto' 
   let head = command.slice(0, cut)
   for (const pattern of [...BYPASS, ...MODE_FLAGS]) head = head.replace(pattern, '$1')
   if (!flags || !program) return head + command.slice(cut)
-  return `${program.word} ${flags}${head.slice(program.word.length)}${command.slice(cut)}`
+  // Orca supplies its authorized servers via --mcp-config. Never auto-trust repository servers.
+  const strict = orcaMcpOnly && name === 'claude' && mode === 'auto' && !head.includes('--strict-mcp-config')
+  return `${program.word} ${flags}${strict ? ' --strict-mcp-config' : ''}${head.slice(program.word.length)}${command.slice(cut)}`
 }
 
 // ---- Model and reasoning effort ---------------------------------------------

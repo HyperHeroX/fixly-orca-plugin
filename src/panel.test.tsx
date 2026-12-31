@@ -685,13 +685,13 @@ test('batch mode validates whole seconds, remembers reuse and switches back to p
 })
 
 test('resuming a batch requires confirmation and excludes holds, submissions and resolved cards', async () => {
-  const current = sampleState()
+  const current = sampleState({ server: 'https://fixly.ing' })
   const states = ['interrupted', 'paused', 'decision', 'review', 'resolved']
   current.runs = states.map((batchState, i) => ({
     projectId: 1, cardId: i + 1, key: '#' + i, title: batchState, agent: 'claude', choice: null,
     batchState, batchId: 'B-7', state: 'done', workspaceId: 'ws-1', isolation: 'worktree',
     startedAt: 125, ...(batchState === 'review' ? { submittedAt: 180 } : {}), returned: i === 0,
-    claimed: true, blocked: false, remote: false, url: ORIGIN + '/projects/1/bugs/' + (i + 1)
+    claimed: false, blocked: false, remote: false, url: ORIGIN + '/projects/1/bugs/' + (i + 1)
   }))
   current.review = [{ projectId: 1, cardId: 4, key: '#3', title: 'Review', projectName: 'Fixly Web',
     reviewer: 'customer', listName: 'Doing', assignee: 'developer', blockedReason: null, url: ORIGIN + '/projects/1/bugs/4' }]
@@ -707,6 +707,7 @@ test('resuming a batch requires confirmation and excludes holds, submissions and
   assert.ok(view.find({ text: '曾退回' }))
   assert.equal(view.findAll({ text: '續辦原批次' }).length, 1)
   await view.press({ text: '續辦原批次' })
+  assert.ok(view.find({ text: /MCP 伺服器登入 Fixly/ }))
   await view.press({ text: '取消' })
   await view.press({ text: '續辦原批次' })
   assert.deepEqual(calls, [])

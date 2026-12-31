@@ -18,6 +18,8 @@
 
 開啟「新卡優先通知同專案的原主 Agent」後，僅在可核對原帳號、工作區與終端時追加。送達不明時先查原對話與卡片，確認沒有進行中的工作才取消保留的佇列再處理。若先前工作停止，請在外掛確認原工作區並選「續辦原批次」。續辦會排除已送審、暫停、等待決策、其他人負責及無法處理的卡。
 
+使用 fixly.ing 的本機 Claude Code 自動批次時，先到 Orca「設定 → MCP 伺服器」登入 Fixly。請使用 Claude Code 2.1.246 以上版本。新批次與重新啟動的批次使用 `--strict-mcp-config`，只載入 Orca 以 `--mcp-config` 傳入的 MCP，略過專案與使用者設定中的其他伺服器。需要這些伺服器時可選「沿用 Orca 的 agent 參數」。若因登入失敗停工，請完成登入、確認原作業已停止並關閉原終端機，再按「續辦原批次」。外掛會在原工作區啟動新作業，連線狀態不明時不會重開。
+
 派工主機保存每張卡最近一次的派工來源、起始時間與觀察到的送審、退回和結束狀態。不同主機的外掛不共用佇列，同專案只在一台主機啟用自動派工。
 
 Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in to Fixly and create an account key under **My API keys** with MCP sharing enabled. Paste it once into **Settings → Plugin API key**. For each trusted agent host, choose **Set up Fixly MCP → Verify and configure**. This stores a copy in the user configuration of Claude Code and, since v0.23, Codex (`~/.codex/config.toml`), Pi 0.99+ (`~/.pi/agent/mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json`, needs the `agy` command), whichever that host has. Restart running agents afterwards. Since v0.24 the plugin also adds Fixly to Orca’s own **Settings → MCP servers** (https://fixly.ing/mcp). Sign in there once and agents in that Orca can use it without a key; remove any Fixly server you added by hand, since Orca does not merge the two. **Setup guide** in the same place opens the Fixly site’s page on every way to connect an agent, including signing in without a key where the site allows it. Existing read-only keys need an explicit upgrade in Fixly. Revoking a shared key disconnects both clients. Choose **English** at the top of the sidebar. Choose **繁中** to switch back. Orca remembers the panel language. Licensed under Apache-2.0.

@@ -139,6 +139,7 @@ function host(options: { folder?: boolean; isolated?: boolean; settings?: Record
       },
       'workspace.list': { workspaces: [{ id: 'folder:test', kind: 'folder', hostId: 'local', projectId: 'repo-1', path: 'E:/repo', name: 'fixly-web', branch: null }], truncated: false },
       'workspace.create': options.isolated ? ({ name }: { name: string }) => ({ workspaceId: 'ws-' + name }) : { workspaceId: 'ws-1', terminalId: 'term-1' },
+      'agent.launch': { terminalId: 'term-new' },
       'workspace.open': { opened: true },
       'statusBar.update': { ok: true },
       'notifications.show': { delivered: true }
@@ -1328,6 +1329,57 @@ test('a verified existing planner receives one append and resumes only eligible 
   assert.match(sent[2], /Resume this batch/)
   assert.match(sent[2], /card_id=\[7,8,9\]/)
   assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+})
+
+test('local Claude auto batches keep Orca MCP and skip project servers only for their own launch', async () => {
+  const origin = 'https://fixly.ing'
+  fakeFixly(origin)
+  const mock = host({ settings: { serverUrl: origin }, secrets: { [`token:${origin}`]: TOKEN },
+    storage: { [`mapping:${origin}`]: BOTH_MAPPED, [`projectSettings:${origin}`]: { '1': { batch: true } } } })
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.startAll', { projectId: 1 })
+  const command = "claude --mcp-config='orca.json' -- 'plan'"
+  assert.equal(await commandAfterHook(command, 'other'), command)
+  assert.equal(await commandAfterHook(command, 'ws-1'),
+    "claude --permission-mode auto --no-chrome --strict-mcp-config --mcp-config='orca.json' -- 'plan'")
+})
+
+test('an explicitly closed planner restarts once in its original identity workspace', async () => {
+  const origin = 'https://fixly.ing'
+  const fake = fakeFixly(origin)
+  const workspaceId = 'identity:wt2:local:original'
+  const worktree = { id: 'repo-1::/work', address: { environment: 'local', worktree: workspaceId },
+    repoId: 'repo-1', branch: 'refs/heads/dev/fixly-1-4', isMainWorktree: false }
+  const terminal = { handle: 'term_old', worktreeId: worktree.id, connected: false, orphaned: true, exitCause: { kind: 'unknown' } }
+  main.useOrcaCli(async args => {
+    if (args[0] === 'worktree') return { worktree }
+    if (args[0] === 'terminal') return { terminal }
+    throw new Error('Unexpected delivery')
+  })
+  const mock = host({ settings: { serverUrl: origin }, secrets: { [`token:${origin}`]: TOKEN },
+    storage: { [`mapping:${origin}`]: BOTH_MAPPED, [`projectSettings:${origin}`]: { '1': { batch: true } },
+      [`runs:${origin}`]: { '1:4': {
+        projectId: 1, cardId: 4, agent: 'claude', batchLogin: 'agent@example.com', batchId: 'a98285a7-8e64-4393-8a19-44dc94132d2d',
+        workspaceId, terminalId: terminal.handle, anchor: 4, startedAt: 10, state: 'done'
+      } } } })
+  worker = await mountWorker(main, { host: mock })
+  const resume = () => worker!.request('fixly.resumeBatch', { projectId: 1, cardId: 4, startedAt: 10 })
+  assert.equal((await resume()).ok, false)
+  terminal.exitCause.kind = 'operator_close'
+  worktree.address.worktree = 'identity:wt2:local:other'
+  assert.equal((await resume()).ok, false)
+  worktree.address.worktree = workspaceId
+  fake.cards[1] = [{ ...card(4, 'Held'), work: { state: 'unassigned', mode: 'paused' } }]
+  assert.equal((await resume()).ok, false)
+  fake.cards[1] = [card(4, 'Open')]
+  assert.equal(paramsOf(mock, 'agent.launch').length, 0)
+  assert.equal((await resume()).ok, true)
+  assert.match(await commandAfterHook('claude', worktree.id), /--strict-mcp-config/)
+  assert.equal(await commandAfterHook('claude', worktree.id), 'claude')
+  assert.equal((await resume()).ok, false)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+  assert.deepEqual(paramsOf(mock, 'agent.launch').map(call => call.workspaceId), [workspaceId])
+  assert.match(paramsOf(mock, 'agent.launch')[0].prompt, /Resume this batch/)
 })
 
 test('a lost append receipt is held across restarts and never becomes a single-card launch', async () => {

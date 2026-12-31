@@ -610,6 +610,8 @@ function BatchActions(run: RunView, board?: BoardProgress) {
   if (read(confirmAction) !== action) return <Button size="sm" variant="outline" disabled={Boolean(read(busy))}
     onPress={() => set(confirmAction, action)}>{t('續辦原批次', 'Resume batch')}</Button>
   return <Callout tone="warning" title={t('原批次的作業都已停止了嗎？', 'Has all work in this batch stopped?')}>
+    {run.agent === 'claude' && !run.remote && run.claimed === false && read(state)?.server === DEFAULT_SERVER ?
+      <Text size="xs">{t('如果 Claude 提示尚未登入，請先到 Orca 設定 → MCP 伺服器登入 Fixly，再接續批次。', 'If Claude asks you to sign in, sign in to Fixly under Orca Settings → MCP servers before resuming.')}</Text> : null}
     <Text size="xs">{t('請先開啟工作區核對原任務與交付。確認後會重新查卡，在原工作區接續可處理的卡片，略過暫停、待決策及已送驗的卡片。', 'Open the workspace to check previous work and handoffs first. The agent will recheck cards and resume eligible work there, skipping paused cards, decisions and submissions.')}</Text>
     <Row gap="xs" wrap>
       <Button size="sm" variant="ghost" onPress={() => set(confirmAction, null)}>{t('取消', 'Cancel')}</Button>

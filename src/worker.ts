@@ -224,6 +224,7 @@ interface Config {
 
 /** A card being handed to an agent, to recognise its launch in Orca's hooks. */
 type Launch = {
+  batchKey?: string
   /** The card's project settings at the time: they decide the launch's permissions and model. */
   settings: ProjectSettings
   marker: string
@@ -1956,24 +1957,32 @@ class FixlyWorker {
     const row = isRecord(result) && isRecord(result.worktree) ? result.worktree : null
     const address = row && isRecord(row.address) ? row.address : null
     const branch = typeof row?.branch === 'string' ? row.branch.split('/').pop() : null
-    if (!row || row.id !== run.workspaceId || row.repoId !== target.orcaProjectId || row.isArchived ||
+    // Orca can give the plugin an identity selector but the terminal a repo::path id.
+    const sameIdentity = run.workspaceId.startsWith('identity:') && address?.worktree === run.workspaceId &&
+      address.environment === environment
+    if (!row || typeof row.id !== 'string' || !row.id || (row.id !== run.workspaceId && !sameIdentity) ||
+        row.repoId !== target.orcaProjectId || row.isArchived ||
         (row.hostId && row.hostId !== 'local') || (run.remote && address?.environment !== environment) ||
         (target.kind === 'git' && (row.isMainWorktree !== false || branch !== workspaceName(run.projectId, run.anchor))) ||
         (target.kind === 'folder' && row.path !== (target.path ?? this.orcaProjects.find(p =>
           p.key === projectKey(target.orcaProjectId, target.hostId))?.path))) return null
-    if (!run.terminalId) return resume ? { environment, live: false } : null
+    const stopped = { environment, live: false, worktreeId: row.id }
+    if (!run.terminalId) return resume ? stopped : null
     let response: unknown
     try {
       response = await cli(['terminal', 'show', '--environment', environment, '--terminal', run.terminalId], 20_000)
     } catch (error) {
       if (resume && error instanceof RemoteError && /not found|unknown terminal|no such terminal|terminal_not_found/i.test(error.message))
-        return { environment, live: false }
+        return stopped
       throw error
     }
     const term = isRecord(response) && isRecord(response.terminal) ? response.terminal : null
-    if (!term || term.handle !== run.terminalId || term.worktreeId !== run.workspaceId ||
-        term.orphaned || term.connected === false && !term.exited && !term.closed) return null
-    return { environment, live: !term.exited && !term.closed }
+    if (!term || term.handle !== run.terminalId ||
+        (term.worktreeId !== run.workspaceId && term.worktreeId !== row.id)) return null
+    const closed = term.exited || term.closed || (term.connected === false &&
+      isRecord(term.exitCause) && term.exitCause.kind === 'operator_close')
+    if (!closed && (term.orphaned || term.connected === false)) return null
+    return closed ? stopped : { environment, live: true, worktreeId: row.id }
   }
 
   private async sendBatch(cli: CliRun, run: Run, environment: string, prompt: string): Promise<void> {
@@ -2045,7 +2054,7 @@ class FixlyWorker {
       } else {
         marker = runKey(projectId, anchor)
         const launch: Launch = {
-          settings, marker: promptMarker(projectId, anchor),
+          settings, batchKey: marker, marker: promptMarker(projectId, anchor),
           branch: new RegExp(`(^|/)${workspaceName(projectId, anchor)}$`),
           workspaceIds: new Set(), until: Date.now() + LAUNCH_WINDOW_MS
         }
@@ -2121,9 +2130,9 @@ class FixlyWorker {
       const board = await this.readBoard(connection, project)
       if (!board || this.mapping[String(projectId)] !== target || JSON.stringify(this.settingsFor(projectId)) !== JSON.stringify(settings) ||
         this.runs[runKey(projectId, cardId)] !== source) return fail()
-      const safe = [...board.open, ...board.progress].filter(c => !c.blockedReason &&
-        (canAssign(c) || (isMine(c.assignee, latest.login) &&
-          ![c.work?.state, c.work?.mode].some(s => s && ['paused','decision','deletion','blocked','review'].includes(s)))))
+      const safe = [...board.open, ...board.progress].filter(c => !c.blockedReason && !c.collection?.active &&
+        ![c.work?.state, c.work?.mode].some(s => s && ['paused','decision','deletion','blocked','review'].includes(s)) &&
+        (canAssign(c) || isMine(c.assignee, latest.login)))
       const rows = group.filter(r => safe.some(c => c.id === r.cardId))
       if (!rows.includes(source)) return this.outcome(false, '原批次目前沒有可續辦的卡片。')
       const capacity = Math.min(available, source.capacity ?? 1)
@@ -2136,17 +2145,19 @@ class FixlyWorker {
         const command = remoteAgentCommand(settings.agent, prompt, settings.permissions, choiceOf(settings))
         terminal = await startRemoteTerminal(cli, destination.environment, source.workspaceId, 'Fixly batch', command)
       } else {
-        const launch: Launch = { settings, marker: promptMarker(projectId, rows[0].cardId), branch: /^$/,
-          workspaceIds: new Set([source.workspaceId]), until: Date.now() + LAUNCH_WINDOW_MS }
+        const launch: Launch = { settings, batchKey: id, marker: promptMarker(projectId, rows[0].cardId), branch: /^$/,
+          workspaceIds: new Set([source.workspaceId, destination.worktreeId]), until: Date.now() + LAUNCH_WINDOW_MS }
         this.launches.set(id, launch)
         try {
           const started = await this.orca.host.call('agent.launch', { workspaceId: source.workspaceId, agent: settings.agent, prompt })
           terminal = started.terminalId ?? null
-        } finally {
+        } catch (error) {
           this.launches.delete(id)
+          throw error
         }
       }
       for (const row of rows) {
+        if (!destination.live) row.startedAt = Date.now()
         row.terminalId = terminal
         row.capacity = capacity
         row.state = 'working'
@@ -2448,10 +2459,16 @@ class FixlyWorker {
       // A folder launch sends its prompt after the agent starts; while one is in flight, a folder launch of the same agent is it.
       (event.workspaceKind === 'folder' ? this.folderLaunches.find((launch) => launch.settings.agent === event.agent) : undefined)
     if (!ours) return
+    // The launch hook can arrive after agent.launch returns. Consume it only once.
+    if (ours.batchKey) {
+      if (event.agent !== ours.settings.agent) return
+      this.launches.delete(ours.batchKey)
+    }
     // The card's own project decides the permissions and the model.
     const mode = ours.settings.permissions
     const choice = choiceOf(ours.settings)
-    const permitted = mode === 'inherit' ? event.command : withPermissionMode(event.command, event.agent, mode)
+    const orcaMcpOnly = !!ours.batchKey && this.config.origin === DEFAULT_SERVER
+    const permitted = mode === 'inherit' ? event.command : withPermissionMode(event.command, event.agent, mode, orcaMcpOnly)
     const command = withAgentChoice(permitted, event.agent, choice)
     if (command === event.command) return
     const label = choiceLabel(choice)
