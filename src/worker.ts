@@ -2550,7 +2550,7 @@ class FixlyWorker {
       const orcaProject = key ? this.orcaProjects.find((item) => item.key === key) : undefined
       return {
       projectId: project.id,
-      globalPilot: project.globalPilot,
+      globalPilot: project.globalPilot ?? false,
       name: project.name,
       role: project.role,
       settings: copySettings(this.settingsFor(project.id)),

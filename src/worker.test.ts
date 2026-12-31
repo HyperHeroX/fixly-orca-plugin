@@ -316,10 +316,13 @@ test('lists open cards only for projects mapped to an Orca project', async () =>
   assert.ok(!fake.seen.some((request) => request.name === 'list_cards' && request.url !== `${ORIGIN}/mcp`))
 })
 
-test('ordinary open cards produce JSON-safe panel replies and live updates', async () => {
-  fakeFixly()
+test('mixed pilot and legacy projects produce JSON-safe panel replies and live updates', async () => {
+  const fake = fakeFixly()
+  fake.projects[1] = { id: 2, global_pilot: false, name: 'Standard', lists: [] }
+  fake.projects.push({ id: 3, name: 'Legacy', lists: [] })
   worker = await mountWorker(main, { host: connected() })
   const initial = await worker.request('fixly.state')
+  assert.deepEqual(initial.projects.map(project => project.globalPilot), [true, false, false])
   assert.equal(initial.projects[0].cards.length, 1)
   assert.ok(!('failure' in initial.projects[0].cards[0]))
   const refreshed = await worker.request('fixly.refresh')
