@@ -32,9 +32,10 @@ export function sampleState(overrides: Partial<PanelState> = {}): PanelState {
     ],
     maxAgents: 2,
     hosts: [
-      { key: 'local', label: '本機', status: 'ok', detail: '✓ Connected' },
-      { key: 'runtime:env-1', label: '遠端 Orca build-box', status: 'missing', detail: null }
+      { key: 'local', label: '本機', status: 'ok', detail: '✓ Connected', checkedAt: 1_765_000_000_000 },
+      { key: 'runtime:env-1', label: '遠端 Orca build-box', status: 'missing', detail: null, checkedAt: null }
     ],
+    staleChats: null,
     remoteProjects: true,
     projects: [
       {

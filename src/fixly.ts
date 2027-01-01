@@ -422,6 +422,8 @@ export interface Activity {
   cardId: number | null
   cardKey: string | null
   cardTitle: string
+  /** When it happened, in milliseconds since the epoch. Missing on an older Fixly. */
+  at?: number
 }
 
 export type Approval = { id: string; projectId: number; cardId: number; marker?: string; followup?: true }
@@ -458,7 +460,8 @@ export function parseEventPage(value: unknown): EventPage {
     const projectId = id(data.project_id)
     if (projectId === null) continue
     const cardId = typeof data.card_id === 'string' && /^\d{1,15}$/.test(data.card_id) ? Number(data.card_id) : null
-    events.push({ ...(typeof data.actor === 'string' && data.actor ? { actor: data.actor } : {}), kind: data.kind as ActivityKind, projectId, cardId, cardKey: cardKey(data.card_key), cardTitle: plainText(data.card_title, 120) })
+    const at = isRecord(item) && typeof item.timestamp === 'string' ? Date.parse(item.timestamp) : Number.NaN
+    events.push({ ...(at > 0 ? { at } : {}), ...(typeof data.actor === 'string' && data.actor ? { actor: data.actor } : {}), kind: data.kind as ActivityKind, projectId, cardId, cardKey: cardKey(data.card_key), cardTitle: plainText(data.card_title, 120) })
   }
   const next = typeof value.nextPollMs === 'number' && Number.isFinite(value.nextPollMs) ? value.nextPollMs : null
   const approvals: Approval[] = []

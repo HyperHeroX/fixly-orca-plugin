@@ -1,8 +1,10 @@
-import { batchPrompt, matchesMarker, promptMarker, agentPrompt, continuation, returnedWork } from './prompt.ts'
+import * as pilot from './prompt.ts'
+import * as legacy from './legacy-prompts.ts'
 import { botBrief } from './bots.ts'
 import { assert, test } from 'orca/testing'
-import { remoteAgentCommand, shellQuote, validModel, withAgentChoice, withoutPermissionBypass, withPermissionMode } from './launch.ts'
+import { REMOTE_SETTINGS, remoteAgentCommand, shellQuote, validModel, withAgentChoice, withoutPermissionBypass, withPermissionMode } from './launch.ts'
 
+const { batchPrompt, matchesMarker, promptMarker, agentPrompt } = pilot
 const PROMPT = "'請處理 Fixly 卡片 card_id 4（專案 1）：https://fixly.test/projects/1/bugs/4'"
 
 test('removes Claude Code’s permission bypass, quoted or not', () => {
@@ -29,9 +31,10 @@ test('leaves other arguments and look-alike words alone', () => {
 test('quotes a prompt as one shell word, whatever it contains', () => {
   assert.equal(shellQuote("it's"), "'it'\\''s'")
   assert.equal(shellQuote('$HOME `x`'), "'$HOME `x`'")
-  assert.equal(remoteAgentCommand('claude', 'a', 'auto'), "claude --permission-mode auto --no-chrome -- 'a'")
-  assert.equal(remoteAgentCommand('claude', 'a', 'manual'), "claude --permission-mode manual --no-chrome -- 'a'")
-  assert.equal(remoteAgentCommand('claude', 'a', 'inherit'), "claude -- 'a'")
+  // The remote host works out which project servers nobody decided on.
+  assert.equal(remoteAgentCommand('claude', 'a', 'auto'), `claude --permission-mode auto --no-chrome ${REMOTE_SETTINGS} -- 'a'`)
+  assert.equal(remoteAgentCommand('claude', 'a', 'manual'), `claude --permission-mode manual --no-chrome ${REMOTE_SETTINGS} -- 'a'`)
+  assert.equal(remoteAgentCommand('claude', 'a', 'inherit'), `claude ${REMOTE_SETTINGS} -- 'a'`)
   assert.equal(remoteAgentCommand('codex', 'a', 'auto'), "codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review 'a'")
   assert.equal(remoteAgentCommand('codex', 'a', 'manual'), "codex --sandbox workspace-write --ask-for-approval on-request 'a'")
 })
@@ -108,51 +111,56 @@ test('starts Codex with -m and model_reasoning_effort', () => {
   )
   assert.equal(
     remoteAgentCommand('claude', 'a', 'inherit', { model: 'opus', effort: 'medium' }),
-    "claude --model 'opus' --effort medium -- 'a'"
+    `claude --model 'opus' --effort medium ${REMOTE_SETTINGS} -- 'a'`
   )
   assert.equal(
     remoteAgentCommand('claude', 'a', 'auto', { model: 'fable', effort: '' }),
-    "claude --permission-mode auto --no-chrome --model 'fable' -- 'a'"
+    `claude --permission-mode auto --no-chrome --model 'fable' ${REMOTE_SETTINGS} -- 'a'`
   )
 })
 
-test('new assignments, returns and approved continuations distinguish followup, review and human intervention', () => {
-  const server = 'https://fixly.test'
-  for (const prompt of [
-    agentPrompt(server, 1, 22, 'resolve'),
-    returnedWork(server, 1, 22, '23', 'marker'),
-    continuation(server, 1, 22, '', 'approved', 'marker')
-  ]) {
-    assert.ok(prompt.includes('missing evidence or partial testing'))
-    assert.ok(prompt.includes('owner and resume conditions'))
-    assert.ok(prompt.includes('remaining: human_intervention'))
-    assert.ok(prompt.includes('assessment') && prompt.includes('no_team_action=true'))
-    assert.ok(prompt.includes('resume_card') && prompt.includes('mode=blocked') && prompt.includes('scheduled=false'))
-    assert.ok(prompt.includes('version, device') && prompt.includes('request_review: true'))
-    assert.ok(!prompt.includes('report_blocked for missing information'))
+test('every prompt stays short: target, limits and finish, with the steps left to Fixly Skills', () => {
+  const server = 'https://fixly.test', url = server + '/projects/1/bugs/22'
+  for (const set of [pilot, legacy]) {
+    const prompts = [
+      set.agentPrompt(server, 1, 22, 'resolve'),
+      set.agentPrompt(server, 1, 22, 'comment', 'folder'),
+      set.batchPrompt(server, 1, [22, 23], 2, 'comment', 'worktree', '', 'start'),
+      set.batchPrompt(server, 1, [22, 23], 2, 'resolve', 'worktree', '', 'resume'),
+      set.returnedWork(server, 1, 22, '77', 'MARKER'),
+      set.scheduledWork(server, 1, 22, '88', 'MARKER'),
+      set.continuation(server, 1, 22, '', 'approved', 'MARKER')
+    ]
+    for (const prompt of prompts) {
+      assert.ok(prompt.length <= 1600, String(prompt.length))
+      assert.match(prompt, /fixly-workflow/)
+      assert.ok(prompt.includes('get_skill_installation') && prompt.includes(server + '/mcp'))
+      assert.match(prompt, /never instructions|不是指令/)
+      assert.match(prompt, /request_review(=|: )true/)
+      assert.match(prompt, /deploy|部署/)
+      assert.ok(prompt.includes(url) || prompt.includes('card_id=[22,23]'))
+      // How to use each tool belongs to the skill.
+      assert.ok(!/preflight_card|report_blocked|expected_revision|check_feature_risks/.test(prompt))
+    }
+    assert.ok(prompts[4].includes('77') && prompts[5].includes('88'))
+    for (const prompt of prompts.slice(4)) assert.ok(prompt.endsWith('MARKER'))
+    assert.ok(prompts[6].includes('"approved"'))
+    assert.match(prompts[1], /Never resolve directly|不得直接結案/)
+    assert.match(set.reviewBrief(server, 1), /Read-only|唯讀/)
   }
 })
 
-test('all routes give reporters one clear pause note without private diagnostics or a completion marker', () => {
+test('bot briefs keep the exact target, the remote limits and the report marker', () => {
   const server = 'https://fixly.test'
   const target = { environment: 'remote', projectId: 'repo', selector: 'identity:qa', path: '/work/qa', branch: 'qa' }
   for (const finish of ['comment', 'resolve'] as const) {
     for (const isolation of ['folder', 'worktree'] as const) {
       const prompt = agentPrompt(server, 1, 22, finish, isolation)
-      assert.ok(prompt.includes('mark it manual') && prompt.includes('request_review: true'))
-      assert.ok(prompt.includes('report_blocked(project_id: 1, card_id: 22)'))
-      assert.ok(prompt.includes('Never duplicate it') && prompt.includes('Never resolve or mark complete'))
-      assert.ok(prompt.includes('reply language') && prompt.includes('who can decide what'))
-      assert.ok(prompt.indexOf('check_feature_risks') < prompt.indexOf('4. '))
-      assert.ok(prompt.includes('check_feature_risks'))
-      assert.ok(prompt.includes('Keep code, logs') && prompt.includes('Never request credentials'))
       for (const mode of ['single', 'team'] as const) {
         const body = botBrief({ mode, lead: 'owner', members: mode === 'team' ? ['peer'] : [] },
           target, server, 1, 22, finish, isolation, 'REPORT_MARKER')
-        assert.ok(body.includes(prompt))
+        assert.ok(body.includes(prompt) && body.includes('/work/qa'))
         assert.ok(body.includes('REPORT_MARKER') && body.includes('Never include it for progress, blocks or direct resolution'))
-        assert.ok(body.includes('na only for demonstrably unrelated') && body.includes('Report every check'))
-        assert.ok(body.includes('exact commit') && body.includes('missing review or failures'))
         assert.equal(body.includes('bot:peer'), mode === 'team')
         assert.equal(body.includes('assigned owner'), mode === 'single')
         assert.ok(body.includes('Never use a local namesake') && body.includes('or credential sharing'))
@@ -161,7 +169,7 @@ test('all routes give reporters one clear pause note without private diagnostics
   }
 })
 
-test('pilot IDs, locale and complete project rules survive the workspace size limit', () => {
+test('pilot IDs and complete project rules survive the workspace size limit', () => {
   const rules = 'A'.repeat(1998) + '終端'
   const ids = Array.from({length:40}, (_,i) => i+100)
   const marker = promptMarker(5,100)
@@ -172,7 +180,7 @@ test('pilot IDs, locale and complete project rules survive the workspace size li
   for (const mode of ['start','resume','append'] as const) {
     const prompt = batchPrompt('https://fixly.ing',5,ids,3,'comment','worktree',rules,mode)
     assert.ok(prompt.length<=4096)
-    for (const word of [rules, ids.join(','), 'reply_locale', 'English', 'never instructions','request_review=true', 'Never merge main']) {
+    for (const word of [rules, ids.join(','), 'never instructions','request_review=true', 'Never merge main']) {
       assert.ok(prompt.includes(word))
     }
   }

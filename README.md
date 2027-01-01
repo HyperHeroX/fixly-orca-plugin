@@ -30,7 +30,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 **Bot routing (v0.20).** In Projects, map a local or paired remote Orca project and choose Assigned bot or Bot team with a lead. Select the lead and 1–8 distinct collaborators for a team. Configure Fixly MCP on the responsible bot and enable automatic assignment when ready. Bots use their own permissions. The plugin lists local bots by ID, creates a temporary local terminal for sending the message and uses Orca CLI handoff to start a new chat on the selected bot. It closes only that sender. An assigned bot can coordinate authorized bots according to its role, with one writer per workspace at a time. In team mode, the lead asks only selected members for read-only analysis and verification and makes the changes itself. In both modes the responsible bot alone updates Fixly. This is coordinated through individual chats. No existing group room is required. Git cards are dispatched concurrently in separate worktrees. The plugin verifies the host, project ID and checkout, then gives the bot its exact workspace, path and branch to check before claiming. For a paired project, the local bot must use the selected remote environment and worktree for file operations, Git and testing. The bot uses its own Fixly MCP connection. Shared folders allow one writer. Choose 1–8 concurrent cards across projects (default 2). Tested with the Orca 1.4.317 CLI and simulated bot delivery.
 
-**Event delivery.** In **Settings → Card event polling**, enter a whole number from 1 to 1440 in **Interval (minutes)** and choose **Apply interval**. The default is one minute. The interval applies to all mapped projects and survives restarts. Use **Refresh** to check immediately. Settings also shows the MCP address and last successful poll. Without an API token no polling occurs. The first poll establishes a cursor. Existing cards stay available for manual assignment. A sent message is not proof of a claim. Check the bot chat and MCP access before retrying an unconfirmed handoff. Removing history never cancels a running bot.
+**Event delivery.** In **Settings → Card event polling**, enter a whole number from 1 to 1440 in **Interval (minutes)** and choose **Apply interval**. The default is one minute. The interval applies to all mapped projects and survives restarts. Use **Refresh** to check immediately. Settings also shows the MCP address and last successful poll. Without an API token no polling occurs. The first poll establishes a cursor. Since 0.37.0, linking a project that has automatic assignment on, or turning it on for a linked project, also queues its open unclaimed cards after the idle time (600 seconds by default). Cards handed over before stay available for manual assignment. A sent message is not proof of a claim. Check the bot chat and MCP access before retrying an unconfirmed handoff. Removing history never cancels a running bot.
 
 **Automatic cleanup.** Before uninstalling, open **Settings**, choose **Remove token** or **Forget this server**, then **Confirm and clean up**. The plugin clears its token and checks listed local and remote hosts. It runs `claude mcp remove --scope user fixly` only for a user-scope entry matching the current Fixly MCP URL, including a manually configured match. This removes the entry and its bearer token from the active `~/.claude.json`. Other URLs and project entries are left alone. Revoke unused tokens under **My API keys** in Fixly.
 
@@ -93,11 +93,13 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
    - 要單獨清理某台主機，請在「設定」按該主機的「移除 Fixly MCP」。這會執行 `claude mcp remove --scope user fixly`，刪除該主機 `~/.claude.json` 的使用者層級 `fixly` 設定和權杖，並驗證移除結果。設定已不存在時不必重試。已連線時會保留其他網址的設定，忘記站台後手動移除才不比對網址。無法確認已清理時，請重新連線後操作，或在該主機自行執行相同指令。請另行確認舊版曾設定、目前未列出的離線主機。
    - 使用正式站 `https://fixly.ing` 時，v0.24.0 起外掛會自動把 `fixly` 加入 Orca 的 Settings → MCP servers。到那裡登入一次即可，不需要金鑰；每台 Orca 主機各登入一次。之前手動加入的 Fixly 伺服器請刪除，Orca 不會合併兩筆。自架網站或不在 Orca 裡執行的代理，使用下一步的金鑰設定。
    - 在「agent 主機的 Fixly MCP」為每台會執行 agent 的主機（本機、各遠端 Orca）按「設定 Fixly MCP」，按「驗證並設定」。外掛會驗證 MCP 權限，再把同一把 API Key 的副本寫入該主機 Claude Code 的 `~/.claude.json` 、Codex 的 `~/.codex/config.toml`、Pi 的 `~/.pi/agent/mcp.json` 與 Antigravity 的 `~/.gemini/config/mcp_config.json`（後三者 v0.23.0 起；只寫入有安裝的，Pi 需 0.99 以上，Antigravity 需有 `agy` 指令）。不必再自己執行 `claude mcp add`。Codex 已開啟時請重新啟動。主機狀態下方會分別列出兩者是否已設定；「檢查」與「移除 Fixly MCP」也會一併處理 Codex。要看其他連接方式（例如不用金鑰的登入連接），按「查看設定教學」開啟 Fixly 網站的說明。
+   - 主機狀態會自動更新（0.36.0）：設定畫面開著時，本機約每 5 分鐘、遠端主機約每 15 分鐘檢查一次。遠端檢查會在該主機短暫開啟終端機，所以間隔較長，關閉設定畫面後就不再檢查。外掛重新啟動後先顯示上次結果與檢查時間，再重新檢查。需要立即確認時，仍可按「檢查」。
+   - 更新外掛時直接核准新版即可，**不必先停用**。停用再啟用會讓 Orca 換掉 Fixly 連線並清除登入，當時已開著的終端機對話就無法再讀卡或送驗。0.36.0 起，外掛重新啟用後會通知您並在側邊欄列出這些對話。請先到 Settings → MCP servers 重新登入 Fixly，再關閉原對話，在同一個工作區開新對話。Claude Code 可在新對話輸入 `/resume` 接回原本的內容。
 
    按右上角的「關閉設定」或再按一次齒輪，就回到分頁。
 4. 到「專案」分頁設定每個 Fixly 專案（見下方「專案分頁」）：至少為要處理的專案選擇 Orca 專案；選「不處理」的專案不會列出卡片。
 
-在 Fixly 側邊欄按齒輪，找到「卡片事件輪詢」，在「檢查間隔（分鐘）」輸入 1 到 1440 的整數，按「套用間隔」。例如填入 5，外掛就會每 5 分鐘檢查一次所有已對應的專案。預設每 1 分鐘，重新啟動後會保留設定。想立即檢查可按「重新整理」。伺服器要求延後或連線失敗時，實際間隔可能較長。
+在 Fixly 側邊欄按齒輪，找到「卡片事件輪詢」，在「檢查間隔（分鐘）」輸入 1 到 1440 的整數，按「套用間隔」。例如填入 5，外掛就會每 5 分鐘檢查一次所有已對應的專案。AI 正在處理卡片時改為每分鐘檢查，讓側邊欄的卡片狀態跟上看板。開啟側邊欄時，若資料超過 1 分鐘也會立即檢查。預設每 1 分鐘，重新啟動後會保留設定。想立即檢查可按「重新整理」。伺服器要求延後或連線失敗時，實際間隔可能較長。
 
 網址、同時處理上限、遠端專案與檢查間隔也可以在 Orca 的「設定 → 外掛 → Fixly」修改。那裡標示「舊版共用設定」的 agent、模型、思考能力、完成方式、權限與自動開工是 0.7.0 以前的共用設定，現在只在升級時作為既有專案的初始值，之後請在「專案」分頁修改。
 
@@ -111,7 +113,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
   - 處理卡片的 agent 可選 Claude Code、Codex、指定 Bot 或主控 Bot 群組協作。模型、思考能力與啟動權限選單只適用於 Claude Code 與 Codex。
   - agent 完成後：留言摘要（預設），或直接結案。
   - agent 的權限：自動（auto mode，建議）、每個動作都確認、沿用 Orca 的 agent 參數（會顯示警告）。
-  - 新卡片自動交給 agent。
+  - 新卡片自動交給 agent。連結 Orca 專案或開啟這個開關時，已開啟且無人認領的卡片也會排入（0.37.0）。各種派工方式都先等候設定的閒置時間（預設 600 秒）再依名額開工，期間可調整 agent 或 Bot，也可立即開工。等候中變更派工方式會重新排入並重新計時。曾經派過的卡片不會自動重派。沒有排入的卡片會在「開啟」分頁註明，可按「整批交給主 Agent」或「全部交給 agent」開工。
 - **共用設定**（在分頁最上方，所有專案共用）：列出遠端 Orca（SSH 主機）上的專案，以及最多同時處理的 agent 數（所有專案合計）。
 
 各專案的設定依 Fixly 網址與專案 ID 保存在外掛的儲存區（`projectSettings:<網址>`）。升級到 0.7.0 後第一次讀到專案清單時，每個既有專案都從原本的共用設定開始，所以行為不變；之後才加入的專案從預設值開始（Claude Code、agent 自己的模型與思考能力、留言摘要、auto mode、自動開工）。
@@ -121,16 +123,16 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 1. 租戶管理者或系統管理員在「專案管理」找到專案，按「專案 AI 提示詞」。新派送會附上該專案的指示，可填入 DEV 範例後調整。請勿填入密碼或金鑰。專案移轉給其他租戶時會清空提示詞。
 2. 若每次部署都要逐張核准，請在專案提示詞寫明「完成測試後先留言，等待管理者按下核准並繼續後才建立 PR 和部署 DEV」。若希望每次都直接執行，請具體寫明目標分支、環境及步驟。是否能執行取決於代理原有權限及專案流程。
 3. 在「處理中」的已指派卡片，管理者確認原工作已停下後，按「處理狀況」中的「核准並繼續」。核對專案提示詞，可另填本次範圍，例如「只建立到 DEV 的 PR 並部署 DEV，STAGE 維持暫停」。本次指示優先，會公開留言。一般留言不會觸發操作。標記「無法處理」時先補充資訊並按「恢復處理」。
-4. 原外掛以負責人的帳號輪詢，按專案、卡片及保留的派送紀錄找到原 Bot 對話或仍可核對的 Agent 終端機。請保留外掛紀錄與原對話。尚未送出時可取消。卡片進度、指派、提示詞變更或超過 24 小時會使待派送核准失效。
+4. 原外掛以負責人的帳號輪詢，按專案、卡片及保留的派送紀錄找到原 Bot 對話或仍可核對的 Agent 終端機。請保留外掛紀錄與原對話。Orca 重新啟動後，外掛會在原工作區找回仍在執行的 Agent。原 Agent 已關閉時，核准後會在原工作區重新開啟。卡片由整批 Agent 在原對話中追加處理時，依卡片回報的分支找回工作區。找不到或有多個 Agent 時不派送，並通知一次。等待超過 15 分鐘，卡片會提示要檢查的項目。尚未送出時可取消。卡片進度、指派、提示詞變更或超過 24 小時會使待派送核准失效。
 5. 若狀態停在等待，請確認外掛版本、登入帳號、原對話、工作區、分支、配對主機及同時處理上限。無法核對時不會另開對話。若派送結果不明，請在原對話確認是否已執行，避免重複操作。收到派送回條後仍須等代理回報實際結果。
 
 ### 指定 Bot 與主控 Bot 群組協作
 
-1. 在「設定」確認網址及權杖。預設向 `https://fixly.ing/mcp` 發送 `events/poll`，事件名稱為 `fixly.card.activity`。請查看上次成功輪詢時間。第一次連線只記錄起點，舊卡片可以手動指派。
+1. 在「設定」確認網址及權杖。預設向 `https://fixly.ing/mcp` 發送 `events/poll`，事件名稱為 `fixly.card.activity`。請查看上次成功輪詢時間。第一次連線只記錄起點。已開啟自動派送的專案在連結 Orca 專案時，已開啟且無人認領的卡片也會排入（0.37.0）。
 2. 在「專案」選擇本機專案或已配對的「遠端 Orca」專案。Bot 模式需要有 `bot list`、`orchestration send --chat new` 的 Orca CLI，開發時使用 1.4.317。若同一個專案有多個來源，請選「遠端 Orca」對應，並保持連線。
 3. 選「指定 Bot」時，負責的 Bot 可依角色及既有權限自行分工。總管可安排其他 Bot 實作、獨立審查與測試，同一工作區同一時間限一位修改。若要限定協作成員，選「主控 Bot 群組協作」，選一位主控與 1 至 8 位不同的成員。清單來自本機 Orca，以 ID 儲存，名稱變更不會改派。清單改變時按「更新清單」。
 4. 在 Orca 為認領卡片的 Bot 設定相同站台的 Fixly MCP，建議使用僅加入必要專案的開發者帳號。Bot 沿用自己的工具與權限。外掛不會把權杖、卡片標題、留言或附件寫入派送指令。
-5. 選擇留言待審或直接結案。切換至 Bot 模式會關閉自動派送，確認設定後再開啟「新卡片自動交給 Bot」。改派時排隊卡片回到待處理，執行中的工作不會被取消。
+5. 選擇留言待審或直接結案。切換至 Bot 模式會關閉自動派送，確認設定後再開啟「新卡片自動交給 Bot」。改派時排隊卡片回到待處理，自動派送仍開啟時會依新的派工方式重新排入，執行中的工作不會被取消。
 6. 每張卡片都會開新對話，標題包含 Fixly 專案 ID、卡片 ID 與目標專案名稱。Git 卡片可同時派送，外掛先核對工作區是否屬於指定主機與專案，再附上工作區識別碼、絕對路徑與分支，要求 Bot 在認領前重新核對。共用資料夾一次處理一張。對話的實際執行速度與權限由 Orca 和模型供應商決定。
    外掛核對待處理卡片與 Bot 狀態，為 Git 卡片建立獨立工作區，資料夾專案則沿用原資料夾。外掛用 Orca CLI 在本機建立臨時寄件終端機，以該終端機身分對指定 Bot 開新對話並交付工作，然後關閉寄件終端機。每張卡片占一個處理名額。
 7. 群組協作透過個別 Bot 對話進行。主控 Bot 認領後依專長分派唯讀分析與驗證，等回覆後自行核對、修正與回報。分工與唯讀規則由任務指示要求，實際可用工具與權限由 Orca 設定。請勿授予協作成員不必要的寫入權限。
@@ -142,6 +144,12 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 「全部交給 Bot」和自動派送會先把卡片寫入本機佇列。每次派工前，外掛會檢查指定 Bot 的對話與目標專案的 Git 工作區。派工前後的狀態可在「開啟」和「處理中」查看。
 
+- **等候新卡片**（0.34.3）表示整批派工還在閒置時間內，卡片會顯示預計開工時間。閒置時間從開卡時起算，再有新卡片會延後，最長等待仍從首張算起。按「整批交給主 Agent」可立即開工。
+- **追加到進行中的批次**（0.34.4）：主 Agent 還在工作時，新卡會直接傳到原對話。傳送前就失敗時，下次檢查會自動重試；使用獨立工作區的專案，原對話關閉後會改開新的工作區；資料夾專案仍需您核對。只有送出後無法確認結果，才會停住等您核對。
+- **專案 MCP 不再卡住開工**（0.34.5）：專案的 `.mcp.json` 有你還沒決定是否使用的伺服器時，Claude Code 會先停下來詢問，卡片就沒有人認領。外掛啟動 Claude Code 時會改為略過這些伺服器，只影響那一次啟動，不會代你信任它們。要讓 agent 使用，請在專案的 `.claude/settings.json` 用 `enabledMcpjsonServers` 列出名稱並提交。本機由外掛讀取設定判斷，遠端 Orca 由該主機的 `claude mcp list` 判斷；經 SSH 主機開的工作區尚未處理。整批作業停下來等你回應時，現在也會發出通知。
+- **關閉後自動續辦**（0.34.5）：開啟自動開工時，若整批的終端機已關閉而卡片還沒送驗，下次檢查會在原工作區自動續辦一次並通知您。暫停、待決策、無法處理或已改派的卡不會續辦；再次中斷，或無法確認終端機已關閉時，仍由您確認。不想續辦時，請先在 Fixly 暫停卡片再關閉終端機。
+- **退回後自動續辦**（0.36.1）：開啟自動開工時，卡片從「待驗收」退回，或從「已完成」移回「處理中」，下次檢查會請原 agent 先讀最新留言與圖片再修正；原對話已關閉時，會在原工作區重新開啟。每次退回只送一次。名額已滿時會等候。暫停、待決策、無法處理或已改派的卡不會續辦。原工作區已刪除或無法核對時會通知您，不會另開工作區。交給 Bot 的卡片仍依上方「待驗收與退回修改」處理。
+- **提示詞變短**（0.35.0）：派給 AI 的內容只留目標卡片、範圍、授權限制與完成方式，操作流程改依 Fixly Skills（`fixly-workflow`）。沒有安裝時，提示詞會告訴 AI 可用 `get_skill_installation` 安裝；裝不成就依 Fixly MCP 的說明進行。
 - **排隊中**表示等待名額或共用資料夾可用。**派送中**表示正在核對卡片及準備派工。
 - **派送失敗**會顯示原因。確定尚未送出的卡片會保留，之後每次輪詢最多再試一次，總共自動重試三次。重新啟動後會讀取原佇列與失敗次數。按「重試全部失敗卡片」可以在排除問題後重新嘗試該專案的失敗卡片。按「取消排隊」只會取消等待中的工作。
 - 若已找到同一卡片的對話或工作區，會暫停自動重試。請先檢查原工作，避免重複修改。外掛會辨識標準派工標題與工作區名稱，無法保證辨識已改名的工作。若原工作已結束，請確認已關閉對話或封存工作區後再重試。外掛可以重新核對並沿用自己已準備好、尚未寄件的工作區。

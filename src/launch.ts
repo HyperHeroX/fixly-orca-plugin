@@ -157,6 +157,18 @@ function choiceFlags(agent: string, choice: AgentChoice): string | null {
   return parts.length > 0 ? parts.join(' ') : null
 }
 
+/** Whether this launch could stop at Claude Code's question about a project's MCP servers. */
+export function mayAskAboutMcp(command: string): boolean {
+  const head = command.slice(0, END_OF_OPTIONS.exec(command)?.index)
+  return programOf(head)?.name === 'claude' && !/(^|\s)['"]?--(strict-mcp-config|settings)(?=['"=\s]|$)/.test(head)
+}
+
+/** A Claude Code launch with one more settings file. */
+export function withSettingsFile(command: string, file: string): string {
+  const { word } = programOf(command)!
+  return `${word} --settings ${shellQuote(file)}${command.slice(word.length)}`
+}
+
 /** The program a command starts (`claude`, `codex`, …), from its first word. */
 function programOf(head: string): { word: string; name: string } | null {
   const program = /^\s*(?:'[^']*'|"[^"]*"|[^\s'"]+)/.exec(head)
@@ -186,6 +198,12 @@ export function withAgentChoice(command: string, agent: string, choice: AgentCho
   return `${head.slice(0, program.word.length)} ${flags}${head.slice(program.word.length)}${command.slice(cut)}`
 }
 
+// src/project-mcp.ts for a remote host, whose files this computer cannot read:
+// Claude Code there names the project servers it would ask about. Nothing is
+// left out when it cannot tell, for example in a version that words it differently.
+export const REMOTE_SETTINGS = '--settings "{\\"disabledMcpjsonServers\\":[$([ -f .mcp.json ] && MCP_TIMEOUT=3000 timeout 30 claude mcp list 2>/dev/null' +
+  ` | sed -n 's/^\\([A-Za-z0-9_-]*\\): .*Pending approval.*/"\\1"/p' | paste -sd, -)]}"`
+
 /**
  * The command that starts an agent on a remote Orca. The remote Orca's own
  * agent arguments are not used: they may switch permission checks off.
@@ -194,6 +212,7 @@ export function remoteAgentCommand(agent: string, prompt: string, mode: Permissi
   const quoted = shellQuote(prompt)
   const program = agent === 'codex' ? 'codex' : 'claude'
   const flags = mode === 'inherit' ? null : permissionFlags(program, mode)
-  const parts = [program, flags, choiceFlags(program, choice), program === 'claude' ? '--' : null, quoted]
+  const claude = program === 'claude'
+  const parts = [program, flags, choiceFlags(program, choice), claude ? REMOTE_SETTINGS : null, claude ? '--' : null, quoted]
   return parts.filter((part): part is string => Boolean(part)).join(' ')
 }

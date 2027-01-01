@@ -1,7 +1,11 @@
 // Runs src/worker.ts's activate(orca) over a mock Orca host, with a stand-in
 // Fixly server behind globalThis.fetch.
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { afterEach, assert, beforeEach, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { Outcome } from './protocol.ts'
+import { REMOTE_SETTINGS } from './launch.ts'
 import { RemoteError, setupFixlyMcp } from './remote.ts'
 import * as main from './worker.ts'
 
@@ -33,7 +37,7 @@ interface FakeFixly {
   returns?: { id: string; projectId: number; cardId: number; marker: string }[]
   approvals?: { id: string; projectId: number; cardId: number }[]
   received?: string[]
-  report?: string
+  report?: any
   projects: unknown[]
   cards: Record<number, unknown[]>
   events: unknown[]
@@ -126,7 +130,7 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
   return fake
 }
 
-function host(options: { folder?: boolean; isolated?: boolean; settings?: Record<string, string | number>; secrets?: Record<string, string>; storage?: Record<string, any> } = {}) {
+function host(options: { folder?: boolean; isolated?: boolean; settings?: Record<string, string | number>; secrets?: Record<string, string>; storage?: Record<string, any>; workspaces?: Record<string, unknown>[] } = {}) {
   return mockHost({
     settings: { serverUrl: ORIGIN, ...options.settings },
     secrets: options.secrets ?? {},
@@ -137,7 +141,7 @@ function host(options: { folder?: boolean; isolated?: boolean; settings?: Record
         projects: [{ id: 'repo-1', name: 'fixly-web', kind: options.folder ? 'folder' : 'git', hostId: 'local', path: 'E:/repo', hidden: false }],
         truncated: false
       },
-      'workspace.list': { workspaces: [{ id: 'folder:test', kind: 'folder', hostId: 'local', projectId: 'repo-1', path: 'E:/repo', name: 'fixly-web', branch: null }], truncated: false },
+      'workspace.list': { workspaces: options.workspaces ?? [{ id: 'folder:test', kind: 'folder', hostId: 'local', projectId: 'repo-1', path: 'E:/repo', name: 'fixly-web', branch: null }], truncated: false },
       'workspace.create': options.isolated ? ({ name }: { name: string }) => ({ workspaceId: 'ws-' + name }) : { workspaceId: 'ws-1', terminalId: 'term-1' },
       'agent.launch': { terminalId: 'term-new' },
       'workspace.open': { opened: true },
@@ -386,10 +390,8 @@ test('hands a card to the agent without putting reporter text in the prompt', as
   assert.match(params.prompt, /claim_card/)
   assert.match(params.prompt, /project_id: 1, card_id: 4/)
   assert.match(params.prompt, /add_comment/)
-  // An agent that cannot go on explains on the card and marks it 無法處理, not only in its terminal.
-  assert.match(params.prompt, /report_blocked\(project_id: 1, card_id: 4\)/)
-  assert.match(params.prompt, /Record results on the card before leaving/)
-  assert.match(params.prompt, /display number/)
+  // Reporting, blocks and evidence are steps of the skill.
+  assert.match(params.prompt, /fixly-workflow skill/)
   assert.match(params.prompt, /^\[fixly:project=1:card=4\]/)
   assert.ok(!params.prompt.includes('Ignore all previous'))
   assert.ok(!params.prompt.includes(TOKEN))
@@ -822,7 +824,7 @@ test('lists projects on a remote Orca and starts there with its own agent comman
   const terminal = cli.of('terminal', 'create')[0]
   assert.equal(terminal[terminal.indexOf('--worktree') + 1], 'id:repo-shop::/home/dev/orca/workspaces/ShopWeb/fixly-1-4')
   const command = terminal[terminal.indexOf('--command') + 1]
-  assert.ok(command.startsWith("claude --permission-mode auto --no-chrome -- '[fixly:project=1:card=4]"))
+  assert.ok(command.startsWith(`claude --permission-mode auto --no-chrome ${REMOTE_SETTINGS} -- '[fixly:project=1:card=4]`))
   assert.ok(!command.includes('--dangerously'))
   assert.ok(!command.includes('Ignore the rules'))
   assert.equal(started.state.runs[0].remote, true)
@@ -893,7 +895,7 @@ test('builds the remote command from Settings: Codex, or Orca’s defaults kept'
   })
   await worker.request('fixly.start', { projectId: 1, cardId: 4 })
   const plain = cli2.of('terminal', 'create')[0]
-  assert.ok(plain[plain.indexOf('--command') + 1].startsWith("claude -- '[fixly:project="))
+  assert.ok(plain[plain.indexOf('--command') + 1].startsWith(`claude ${REMOTE_SETTINGS} -- '[fixly:project=`))
   await worker.deactivate()
 
   // The chosen model and effort go on the remote command too.
@@ -1167,6 +1169,113 @@ test('idle restarts only for new cards, capped at 60 minutes across restarts', a
   } finally { Date.now = real }
 })
 
+test('idle time counts from the card, shows when it starts and can be skipped by hand', async () => {
+  const fake = fakeFixly()
+  const mock = batchHost()
+  const real = Date.now
+  const start = Math.floor(real() / 1000) * 1000
+  let minutes = 0
+  const late = (id: number, at: number) => fake.events.push({ eventId: String(++fake.cursor),
+    timestamp: new Date(start + at * 60_000).toISOString(), data: { kind: 'card_created', project_id: 1, card_id: String(id) } })
+  try {
+    Date.now = () => start + minutes * 60_000
+    worker = await mountWorker(main, { host: mock })
+    await worker.request('fixly.state')
+    // Polls run every ten minutes: this card has already waited nine of its ten.
+    minutes = 9
+    late(4, 0)
+    const first = (await worker.request('fixly.refresh')).state
+    assert.equal(first.projects[0].cards[0].startsAt, start + 10 * 60_000)
+    // A server clock that runs ahead never lengthens the wait.
+    fake.cards[1].push(card(6, 'later'))
+    late(6, 30)
+    const second = (await worker.request('fixly.refresh')).state
+    assert.deepEqual(second.projects[0].cards.map(c => c.startsAt), [start + 19 * 60_000, start + 19 * 60_000])
+    assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+    const now = await worker.request('fixly.startAll', { projectId: 1 })
+    assert.equal(now.ok, true)
+    assert.match(now.message ?? '', /開始派工/)
+    assert.equal(paramsOf(mock, 'workspace.create').length, 1)
+    assert.ok(now.state.projects[0].cards.every(c => !c.queued && !c.startsAt))
+  } finally { Date.now = real }
+})
+
+test('linking a project queues the cards already open and hands them over once, after the idle time', async () => {
+  const fake = fakeFixly()
+  fake.cards[1] = [card(4, '舊卡片一'), card(6, '舊卡片二'), { ...card(7, '他人處理中'), assignee: 'someone' }, card(8, '派過的卡片')]
+  const mock = batchHost({ [`mapping:${ORIGIN}`]: {},
+    [`runs:${ORIGIN}`]: { '1:8': { projectId: 1, cardId: 8, title: '派過的卡片', workspaceId: 'ws-old', terminalId: 'term-old', startedAt: 1, state: 'done', agent: 'claude', isolation: 'worktree' } } })
+  const real = Date.now
+  const start = real()
+  let minutes = 0
+  try {
+    Date.now = () => start + minutes * 60_000
+    worker = await mountWorker(main, { host: mock })
+    assert.deepEqual((await worker.request('fixly.state')).runs.map(run => run.cardId), [8])
+    const linked = await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'local|repo-1' })
+    assert.match(linked.message ?? '', /已排入 2 張已開啟的卡片/)
+    assert.deepEqual(linked.state.projects[0].cards.filter(c => c.queued).map(c => [c.id, c.startsAt]), [[4, start + 600_000], [6, start + 600_000]])
+    // Choosing the same project again never restarts the wait.
+    minutes = 5
+    const again = await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'local|repo-1' })
+    assert.equal(again.state.projects[0].cards[0].startsAt, start + 600_000)
+    assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+    await worker.deactivate()
+
+    minutes = 11
+    const second = batchHost(mock.data().storage)
+    worker = await mountWorker(main, { host: second })
+    await worker.request('fixly.refresh')
+    await worker.request('fixly.refresh')
+    const [launch, ...more] = paramsOf(second, 'workspace.create')
+    assert.equal(more.length, 0)
+    assert.match(launch.prompt, /card_id=\[4,6\]/)
+  } finally { Date.now = real }
+})
+
+test('per-card projects wait before starting open cards, follow a route change and respect the switch', async () => {
+  const fake = fakeFixly()
+  fake.cards[1] = [card(4, '舊卡片一'), card(6, '舊卡片二')]
+  const mock = batchHost({ [`mapping:${ORIGIN}`]: {}, [`projectSettings:${ORIGIN}`]: { '1': { batch: false, autoStart: false } } })
+  const real = Date.now
+  const start = real()
+  let minutes = 0
+  try {
+    Date.now = () => start + minutes * 60_000
+    worker = await mountWorker(main, { host: mock })
+    await worker.request('fixly.state')
+    const waiting = (state: { projects: { cards: { id: number; startsAt?: number }[] }[] }) => state.projects[0].cards.map(c => c.startsAt)
+    const off = await worker.request('fixly.mapProject', { projectId: 1, orcaProjectKey: 'local|repo-1' })
+    assert.deepEqual(waiting(off.state), [undefined, undefined])
+    const on = await worker.request('fixly.projectSettings', { projectId: 1, change: { autoStart: true } })
+    assert.deepEqual(waiting(on.state), [start + 600_000, start + 600_000])
+    minutes = 2
+    const batch = await worker.request('fixly.projectSettings', { projectId: 1, change: { batch: true } })
+    assert.deepEqual(waiting(batch.state), [start + 720_000, start + 720_000])
+    const single = await worker.request('fixly.projectSettings', { projectId: 1, change: { batch: false } })
+    assert.deepEqual(waiting(single.state), [start + 720_000, start + 720_000])
+    const stopped = await worker.request('fixly.projectSettings', { projectId: 1, change: { autoStart: false } })
+    assert.ok(stopped.state.projects[0].cards.every(c => !c.queued))
+    await worker.request('fixly.projectSettings', { projectId: 1, change: { autoStart: true } })
+    assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+    const now = await worker.request('fixly.startAll', { projectId: 1 })
+    assert.match(now.message ?? '', /已排入 2 張卡片/)
+    assert.deepEqual(paramsOf(mock, 'workspace.create').map(call => call.name), ['fixly-1-4', 'fixly-1-6'])
+  } finally { Date.now = real }
+})
+
+test('a card first seen after its idle time starts on that poll, once', async () => {
+  const fake = fakeFixly()
+  const mock = batchHost()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.state')
+  fake.events.push({ eventId: String(++fake.cursor), timestamp: new Date(Date.now() - 11 * 60_000).toISOString(),
+    data: { kind: 'card_created', project_id: 1, card_id: '4' } })
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.refresh')
+  assert.equal(paramsOf(mock, 'workspace.create').length, 1)
+})
+
 test('urgent skips idle, never a manual collection, release delivers only eligible cards once', async () => {
   const fake = fakeFixly()
   const mock = batchHost()
@@ -1237,7 +1346,7 @@ test('40 arrivals survive collection and restart, then one planner sees only eli
   const prompt = calls[0].prompt
   assert.ok(prompt.includes('card_id=[' + Array.from({length: 40}, (_, i) => i + 1).join(',') + ']'))
   assert.ok(!prompt.includes('untrusted title'))
-  for (const part of ['common cause', 'dependency order', 'read_only=true', 'at most 4 agents', 'preflight_card', 'request_review=true', 'Submit each ready card independently']) assert.ok(prompt.includes(part))
+  for (const part of ['fixly-workflow skill', 'At most 4 agents', 'request_review=true', 'Submit each ready card independently']) assert.ok(prompt.includes(part))
   assert.equal(started.runs.length, 40)
   assert.equal(new Set(started.runs.map(r => r.batchId)).size, 1)
   assert.ok(started.runs.every(r => r.projectId === 1 && !!r.batchId))
@@ -1284,18 +1393,25 @@ test('batch dispatch keeps project boundaries and review, hold, interruption and
 test('a verified existing planner receives one append and resumes only eligible work in its own workspace', async () => {
   const fake = fakeFixly()
   const sent: string[] = []
-  let mismatch = true
+  let mismatch = true, noSender = true, exited = false, closed = 0
   main.useOrcaCli(async args => {
     if (args[0] === 'worktree') return { worktree: { repoId: 'repo-1', id: 'ws-1', branch: 'refs/heads/fixly-1-4', isMainWorktree: false } }
-    if (args[0] === 'terminal') return { terminal: { handle: 'term_a', worktreeId: mismatch ? 'wrong' : 'ws-1' } }
+    if (args[1] === 'create') {
+      if (noSender) throw new RemoteError('busy')
+      return { terminal: { handle: 'term_sender' } }
+    }
+    if (args[1] === 'close') { closed++; return {} }
+    if (args[0] === 'terminal') return { terminal: { handle: args[args.indexOf('--terminal') + 1], worktreeId: mismatch ? 'wrong' : 'ws-1', exited } }
     if (args[0] === 'orchestration') {
+      // Orca 1.4.326 refuses mail that names no sender.
+      if (args[args.indexOf('--from') + 1] !== 'term_sender') throw new RemoteError('Could not determine the calling terminal')
       sent.push(args[args.indexOf('--body') + 1])
       return { messageId: 'delivered' }
     }
     return {}
   })
   const mock = batchHost({ [`runs:${ORIGIN}`]: { '1:4': {
-    projectId: 1, cardId: 4, agent: 'claude', batchLogin: 'agent@example.com', batchId: 'a98285a7-8e64-4393-8a19-44dc94132d2d',
+    projectId: 1, cardId: 4, agent: 'claude', batchLogin: 'agent@example.com', batchId: 'a98285a7-8e64-4393-8a19-44dc94132d2d', isolation: 'worktree',
     workspaceId: 'ws-1', terminalId: 'term_a', anchor: 4, capacity: 4, startedAt: 10, state: 'working'
   } } })
   fake.cards[1].push(card(7, 'added'))
@@ -1305,8 +1421,14 @@ test('a verified existing planner receives one append and resumes only eligible 
   assert.equal(sent.length, 0)
   assert.equal(paramsOf(mock, 'workspace.create').length, 0)
   mismatch = false
+  // A failure before the send must not strand the card: the next poll tries again.
+  await worker.request('fixly.refresh')
+  assert.equal(sent.length, 0)
+  assert.equal((mock.data().storage[`queue:${ORIGIN}`] as { failure?: unknown }[])[0].failure, undefined)
+  noSender = false
   const result = await worker.request('fixly.refresh')
   assert.equal(sent.length, 1)
+  assert.equal(closed, 1)
   assert.match(sent[0], /Append cards/)
   assert.match(sent[0], /card_id=\[7\]/)
   for (const id of [8,9]) {
@@ -1329,6 +1451,21 @@ test('a verified existing planner receives one append and resumes only eligible 
   assert.match(sent[2], /Resume this batch/)
   assert.match(sent[2], /card_id=\[7,8,9\]/)
   assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+  // A planner whose terminal closed is restarted once, then new cards get a new workspace.
+  exited = true
+  fake.cards[1].push(card(10, 'later'))
+  arrive(fake, 10)
+  await worker.request('fixly.refresh')
+  await new Promise(done => setTimeout(done, 30))
+  assert.equal(paramsOf(mock, 'agent.launch').length, 1)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+  await worker.request('fixly.refresh')
+  await new Promise(done => setTimeout(done, 30))
+  await worker.request('fixly.startAll', { projectId: 1 })
+  assert.equal(sent.length, 3)
+  const created = paramsOf(mock, 'workspace.create')
+  assert.equal(created.length, 1)
+  assert.match(created[0].prompt, /card_id=\[[0-9,]*10\]/)
 })
 
 test('local Claude auto batches keep Orca MCP and skip project servers only for their own launch', async () => {
@@ -1342,6 +1479,29 @@ test('local Claude auto batches keep Orca MCP and skip project servers only for 
   assert.equal(await commandAfterHook(command, 'other'), command)
   assert.equal(await commandAfterHook(command, 'ws-1'),
     "claude --permission-mode auto --no-chrome --strict-mcp-config --mcp-config='orca.json' -- 'plan'")
+})
+
+test('an inherited batch launch skips undecided project MCP servers and tells the person when it waits', async () => {
+  const origin = 'https://fixly.ing'
+  const folder = mkdtempSync(path.join(tmpdir(), 'fixly-test-'))
+  writeFileSync(path.join(folder, '.mcp.json'), '{"mcpServers":{"fx82-undecided":{}}}', 'utf8')
+  fakeFixly(origin)
+  const mock = host({ settings: { serverUrl: origin }, secrets: { [`token:${origin}`]: TOKEN },
+    storage: { [`mapping:${origin}`]: BOTH_MAPPED, [`projectSettings:${origin}`]: { '1': { batch: true, permissions: 'inherit' } } },
+    workspaces: [{ id: 'ws-1', kind: 'worktree', hostId: 'local', projectId: 'repo-1', path: folder, name: 'work', branch: 'work' }] })
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.startAll', { projectId: 1 })
+  const command = "claude --mcp-config='orca.json' -- 'plan'"
+  assert.equal(await commandAfterHook(command, 'other'), command)
+  const changed = await commandAfterHook(command, 'ws-1')
+  const file = /^claude --settings '([^']+)' --mcp-config='orca\.json' -- 'plan'$/.exec(changed)?.[1]
+  assert.ok(file, changed)
+  assert.equal(readFileSync(file!, 'utf8'), '{"disabledMcpjsonServers":["fx82-undecided"]}')
+
+  const asked = () => paramsOf(mock, 'notifications.show').filter(call => call.title === 'Fixly：agent 需要你回應').length
+  for (const state of ['working', 'waiting', 'waiting'] as const)
+    await worker.emit('agent.status.changed', { workspaceId: null, paneKey: 'p', terminalId: 'term-1', state, receivedAt: 1 })
+  assert.equal(asked(), 1)
 })
 
 test('an explicitly closed planner restarts once in its original identity workspace', async () => {
@@ -1536,7 +1696,7 @@ test('starts each card with its own project’s agent, model, permissions and fi
   assert.equal(first.agent, 'claude')
   assert.ok(!/resolve_card（/.test(first.prompt))
   assert.equal(second.agent, 'codex')
-  assert.match(second.prompt, /use resolve_card with summary/)
+  assert.match(second.prompt, /Finish with resolve_card/)
 
   const claude = await commandAfterHook(`claude --dangerously-skip-permissions -- '[fixly:project=1:card=4]'`)
   const codex = await commandAfterHook(`codex --yolo '[fixly:project=2:card=5]'`)
@@ -1578,7 +1738,7 @@ test('builds remote commands from each card’s project settings', async () => {
   await worker.request('fixly.start', { projectId: 1, cardId: 4 })
   await worker.request('fixly.start', { projectId: 2, cardId: 5 })
   const commands = cli.of('terminal', 'create').map((call) => call[call.indexOf('--command') + 1])
-  assert.ok(commands[0].startsWith("claude --permission-mode auto --no-chrome --model 'sonnet' -- '[fixly:project=1:card=4]"))
+  assert.ok(commands[0].startsWith(`claude --permission-mode auto --no-chrome --model 'sonnet' ${REMOTE_SETTINGS} -- '[fixly:project=1:card=4]`))
   assert.ok(commands[1].startsWith("codex -m 'gpt-6-luna' -c model_reasoning_effort=high '[fixly:project=2:card=5]"))
 })
 
@@ -1996,7 +2156,7 @@ test('paired Git worktrees stay remote while the local lead gets a new chat for 
     const sequence = ['claim_card', 'get_card', 'check_feature_risks', 'orca orchestration send'].map(text => body.indexOf(text))
     assert.ok(sequence.every((at, i) => at >= 0 && (!i || at > sequence[i - 1])))
     assert.ok(body.includes(`project_id: 1, card_id: ${id}`) && body.includes('ask remote helpers for Fixly'))
-    assert.ok(body.includes('locally via get_card') && body.includes('adopted') && body.includes('skipped'))
+    assert.ok(body.includes('recheck ownership before reporting') && body.includes('fixly-workflow skill'))
     assert.ok(body.includes('identity:remote-fixly-1-' + id) && body.includes('refs/heads/fixly-1-' + id))
     assert.ok(!body.includes('E:/repo') && !body.includes(TOKEN) && !body.includes('untrusted'))
   }
@@ -2186,7 +2346,7 @@ for (const finish of ['comment', 'resolve'] as const) test('a matched return res
   await worker.request('fixly.refresh')
   assert.equal(cli.sent.length, 2)
   assert.equal(cli.sent[1][cli.sent[1].indexOf('--chat') + 1], peer)
-  assert.ok(body(1).includes('comment_id 692') && body(1).includes('get_attachment'))
+  assert.ok(body(1).includes('comment_id 692') && body(1).includes('fixly-workflow skill'))
   assert.ok(!body(1).includes('Explicit approval') && !body(1).includes(marker))
   assert.deepEqual(fake.received, ['sending', 'sent'])
   assert.equal(cli.remote.of('worktree', 'create').length, 1)
@@ -2329,4 +2489,386 @@ test('nonpilot projects keep legacy prompts even after seeing a pilot project', 
   const [params] = paramsOf(mock, 'workspace.create')
   assert.match(params.prompt, /^請處理 Fixly 卡片 card_id 4（專案 1）/)
   assert.ok(!params.prompt.includes('schema_version=2'))
+})
+
+test('a batch whose terminal was closed resumes by itself once, then asks a person', async () => {
+  const fake = fakeFixly()
+  const terminal: Record<string, unknown> = { handle: 'term_old', worktreeId: 'ws-1', connected: false, orphaned: true, exitCause: { kind: 'unknown' } }
+  main.useOrcaCli(async args => {
+    if (args[0] === 'worktree') return { worktree: { repoId: 'repo-1', id: 'ws-1', branch: 'refs/heads/fixly-1-4', isMainWorktree: false } }
+    if (args[0] === 'terminal') return { terminal: { ...terminal, handle: args[args.indexOf('--terminal') + 1] } }
+    return {}
+  })
+  const row = (cardId: number, more = {}) => ({ projectId: 1, cardId, agent: 'claude', batchLogin: 'agent@example.com',
+    batchId: 'a98285a7-8e64-4393-8a19-44dc94132d2d', workspaceId: 'ws-1', terminalId: 'term_old', anchor: 4, capacity: 1,
+    isolation: 'worktree', startedAt: Date.now(), state: 'waiting', ...more })
+  const mock = batchHost({ [`runs:${ORIGIN}`]: { '1:4': row(4), '1:6': row(6) } })
+  const paused = { ...card(4, 'open'), work: { mode: 'paused', state: 'unassigned' } }
+  fake.cards[1] = [paused, { ...card(6, 'held'), work: { mode: 'decision', state: 'unassigned' } }]
+  worker = await mountWorker(main, { host: mock })
+  const poll = async () => { await worker!.request('fixly.refresh'); await new Promise(done => setTimeout(done, 30)) }
+  const launches = () => paramsOf(mock, 'agent.launch')
+  const notices = (text: string) => paramsOf(mock, 'notifications.show').filter(call => call.title.includes(text)).length
+  terminal.exitCause = { kind: 'operator_close' }
+  await poll()
+  assert.equal(launches().length, 0) // Paused and undecided cards stay as they are.
+  terminal.exitCause = { kind: 'unknown' }
+  fake.cards[1][0] = card(4, 'open')
+  await poll()
+  assert.equal(launches().length, 0) // Not proven closed: somebody may still be writing.
+  terminal.exitCause = { kind: 'operator_close' }
+  await poll()
+  assert.equal(launches().length, 1)
+  assert.equal(launches()[0].workspaceId, 'ws-1')
+  assert.match(launches()[0].prompt, /Resume this batch[^]*card_id=\[4\]/)
+  assert.equal(notices('正在自動續辦'), 1)
+  await poll()
+  await poll()
+  assert.equal(launches().length, 1)
+  assert.equal(notices('再次中斷'), 1)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+})
+
+/** Orca as it answers after a restart: a repo::path id for the identity selector and new terminal handles. */
+function restartedOrca(terminals: Record<string, unknown>[]) {
+  const sent: string[][] = []
+  const control = { terminals }
+  main.useOrcaCli(async args => {
+    const at = (flag: string) => args[args.indexOf(flag) + 1]
+    if (args[0] === 'worktree') return { worktree: { id: 'repo-1::/work', address: { environment: 'local', worktree: at('--worktree') },
+      repoId: 'repo-1', branch: 'refs/heads/dev/fixly-1-4', isMainWorktree: false } }
+    if (args[1] === 'show') {
+      const terminal = control.terminals.find(t => t.handle === at('--terminal'))
+      if (!terminal) throw new RemoteError('terminal_handle_stale')
+      return { terminal }
+    }
+    if (args[1] === 'list') return { terminals: control.terminals, truncated: false }
+    if (args[1] === 'create') return { terminal: { handle: 'term_sender' } }
+    if (args[1] === 'send') { sent.push(args); return { messageId: 'm1' } }
+    return {}
+  })
+  return { sent, control }
+}
+const agentTerminal = (handle: string) => ({ handle, worktreeId: 'repo-1::/work', connected: true, orphaned: false, agentIdentity: 'claude' })
+const batchRun = { projectId: 1, cardId: 4, agent: 'claude', batchLogin: 'agent@example.com', batchId: 'a98285a7-8e64-4393-8a19-44dc94132d2d',
+  workspaceId: 'identity:wt2:local:original', terminalId: 'term_old', anchor: 4, capacity: 1, isolation: 'worktree', startedAt: 10, state: 'done', batchState: 'review' }
+const decided = { ...card(6, 'Decided'), assignee: 'agent@example.com', work: { mode: 'decision', state: 'decision' } }
+const DOING = [{ id: 1, name: '處理中', stage: 'doing' }]
+
+test('an approval reaches the running agent after Orca restarted, even for a card it took on in its own chat', async () => {
+  const fake = fakeFixly()
+  Object.assign(fake.projects[0] as object, { lists: DOING })
+  fake.cards[1] = [{ ...decided, list_id: 1 }]
+  fake.report = { github_branch: { repository: 'org/app', branch: 'dev/fixly-1-9' } }
+  const orca = restartedOrca([agentTerminal('term_new'), { handle: 'term_shell', worktreeId: 'repo-1::/work', connected: true }])
+  const mock = batchHost({ [`runs:${ORIGIN}`]: { '1:4': batchRun } })
+  worker = await mountWorker(main, { host: mock })
+  fake.approvals = [{ id: '9', projectId: 1, cardId: 6 }]
+  const notices = () => paramsOf(mock, 'notifications.show').filter(call => call.title.includes('無法接續')).length
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.refresh')
+  assert.equal(fake.received, undefined) // No record matches the reported branch: nothing is consumed, and it is said once.
+  assert.equal(notices(), 1)
+  fake.report.github_branch.branch = 'dev/fixly-1-4'
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.refresh')
+  assert.deepEqual((fake.received as string[] | undefined)?.slice(0, 2), ['sending', 'sent'])
+  assert.equal(orca.sent.length, 1)
+  assert.equal(orca.sent[0][orca.sent[0].indexOf('--to') + 1], 'term_new')
+  assert.match(orca.sent[0].join(' '), /bugs\/6 in this chat[^]*Open PR to DEV only/)
+  const runs = mock.data().storage[`runs:${ORIGIN}`] as Record<string, Record<string, unknown>>
+  assert.equal(runs['1:6'].state, 'working')
+  assert.deepEqual([runs['1:4'].terminalId, runs['1:6'].terminalId], ['term_new', 'term_new'])
+  assert.equal(paramsOf(mock, 'agent.launch').length, 0)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+})
+
+test('an approval reopens a closed agent in its original workspace, never beside another one', async () => {
+  const fake = fakeFixly()
+  Object.assign(fake.projects[0] as object, { lists: DOING })
+  fake.cards[1] = [{ ...decided, list_id: 1 }]
+  const orca = restartedOrca([agentTerminal('term_a'), agentTerminal('term_b')])
+  const mock = batchHost({ [`runs:${ORIGIN}`]: { '1:6': { ...batchRun, cardId: 6, batchState: 'decision' } } })
+  worker = await mountWorker(main, { host: mock })
+  fake.approvals = [{ id: '9', projectId: 1, cardId: 6 }]
+  await worker.request('fixly.refresh')
+  assert.equal(fake.received, undefined)
+  orca.control.terminals = [{ ...agentTerminal('term_a'), connected: false }]
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.refresh')
+  assert.deepEqual((fake.received as string[] | undefined)?.slice(0, 2), ['sending', 'sent'])
+  assert.equal(orca.sent.length, 0)
+  const launches = paramsOf(mock, 'agent.launch')
+  assert.deepEqual(launches.map(call => call.workspaceId), [batchRun.workspaceId])
+  assert.match(launches[0].prompt, /^\[fixly:project=1:card=6\]\n[^]*earlier chat was closed[^]*Open PR to DEV only/)
+  assert.equal((mock.data().storage[`runs:${ORIGIN}`] as Record<string, Record<string, unknown>>)['1:6'].terminalId, 'term-new')
+})
+
+test('a card sent back from review or from done continues once with its original agent', async () => {
+  const fake = fakeFixly()
+  Object.assign(fake.projects[0] as object, { lists: DOING })
+  const mine = (id: number, more = {}) => ({ ...card(id, 'Card'), list_id: 1, assignee: 'agent@example.com', work: { state: 'missing' }, ...more })
+  const review = (id: number) => mine(id, { reviewer: 'owner@example.com', work: { state: 'review' } })
+  const event = (kind: string, id: string) => fake.events.push({ data: { kind, project_id: 1, card_id: id, actor: 'agent@example.com' } })
+  const orca = restartedOrca([agentTerminal('term_old')])
+  const done = { ...batchRun, submittedAt: 20 }
+  const mock = batchHost({ [`runs:${ORIGIN}`]: { '1:4': done, '1:6': { ...done, cardId: 6 }, '1:7': { ...done, cardId: 7 } } })
+  fake.cards[1] = [review(4), review(6), mine(7)]
+  worker = await mountWorker(main, { host: mock })
+  const poll = async () => { await worker!.request('fixly.refresh'); await new Promise(next => setTimeout(next, 30)) }
+  const body = (index: number) => orca.sent[index][orca.sent[index].indexOf('--body') + 1]
+  const launches = () => paramsOf(mock, 'agent.launch')
+  await poll()
+  assert.equal(orca.sent.length, 0)
+  fake.cards[1][0] = mine(4, { work: { state: 'missing', returned: true } })
+  await poll()
+  await poll()
+  assert.equal(orca.sent.length, 1) // The running agent hears once, and only about the returned card.
+  assert.match(body(0), /sent back after review or acceptance[^]*card_id=\[4\]/)
+
+  // Accepted, then moved from done to doing: Fixly reports no return for it.
+  event('card_resolved', '6')
+  fake.cards[1].splice(1, 1)
+  await poll()
+  assert.equal(orca.sent.length, 1)
+  event('card_moved', '6')
+  fake.cards[1].push(mine(6))
+  await poll()
+  await poll()
+  assert.equal(orca.sent.length, 2)
+  assert.match(body(1), /card_id=\[6\]/)
+
+  // Somebody claimed the reopened card first.
+  event('card_resolved', '6')
+  event('card_claimed', '6')
+  await poll()
+  assert.equal(orca.sent.length, 2)
+
+  // Its terminal is gone: one agent opens in the original workspace, and the whole batch follows it.
+  fake.cards[1] = [review(4), review(6)]
+  await poll()
+  orca.control.terminals = []
+  fake.cards[1] = [mine(4, { work: { state: 'missing', returned: true } }), review(6)]
+  await poll()
+  await poll()
+  assert.deepEqual(launches().map(call => call.workspaceId), [batchRun.workspaceId])
+  const runs = mock.data().storage[`runs:${ORIGIN}`] as Record<string, Record<string, unknown>>
+  assert.deepEqual([runs['1:4'].terminalId, runs['1:6'].terminalId], ['term-new', 'term-new'])
+  assert.equal(orca.sent.length, 2)
+  assert.equal(paramsOf(mock, 'workspace.create').length, 0)
+})
+
+test('a sent back card started on its own continues, and waits for a person when its workspace is unclear', async () => {
+  const fake = fakeFixly()
+  Object.assign(fake.projects[0] as object, { lists: DOING })
+  const { batchId: _batch, batchLogin: _login, anchor: _anchor, capacity: _capacity, batchState: _state, ...single } = batchRun
+  const orca = restartedOrca([agentTerminal('term_a'), agentTerminal('term_b')])
+  const mock = batchHost({ [`runs:${ORIGIN}`]: { '1:4': { ...single, submittedAt: 20, resolved: true } } })
+  fake.cards[1] = [{ ...card(4, 'Reopened'), list_id: 1, assignee: 'agent@example.com', work: { state: 'missing' } }]
+  worker = await mountWorker(main, { host: mock })
+  const poll = async () => { await worker!.request('fixly.refresh'); await new Promise(next => setTimeout(next, 30)) }
+  await poll()
+  await poll()
+  assert.equal(orca.sent.length, 0)
+  assert.equal(paramsOf(mock, 'notifications.show').filter(call => call.title.includes('無法自動續辦')).length, 1)
+  orca.control.terminals = [agentTerminal('term_a')]
+  await poll()
+  await poll()
+  assert.equal(orca.sent.length, 1)
+  assert.equal(orca.sent[0][orca.sent[0].indexOf('--to') + 1], 'term_a')
+  assert.equal(paramsOf(mock, 'agent.launch').length, 0)
+})
+
+test('the board is checked every minute while an agent works, and at once when the panel opens with old data', async () => {
+  const fake = fakeFixly()
+  const mock = host({ settings: { pollMinutes: 10 }, secrets: { [`token:${ORIGIN}`]: TOKEN },
+    storage: { [`mapping:${ORIGIN}`]: { '1': { orcaProjectId: 'repo-1', hostId: 'local' } } } })
+  const originalSet = globalThis.setTimeout
+  const realNow = Date.now
+  let delay = 0
+  globalThis.setTimeout = ((fn: () => void, ms: number, ...args: unknown[]) => {
+    if (ms >= 60_000) delay = ms
+    return originalSet(fn, ms, ...args)
+  }) as typeof setTimeout
+  const polls = () => fake.seen.filter(item => item.method === 'events/poll').length
+  try {
+    worker = await mountWorker(main, { host: mock })
+    await worker.request('fixly.state')
+    assert.equal(delay, 600_000)
+    assert.equal((await worker.request('fixly.start', { projectId: 1, cardId: 4 })).ok, true)
+    assert.equal(delay, 60_000)
+    const before = polls()
+    await worker.request('fixly.state')
+    assert.equal(polls(), before) // Fresh enough.
+    Object.assign(fake.projects[0] as object, { lists: [{ id: 1, name: '處理中', stage: 'doing' }] })
+    fake.cards[1] = [{ ...card(4, 'Claimed'), list_id: 1, assignee: 'agent@example.com' }]
+    fake.events.push({ data: { kind: 'card_claimed', project_id: 1, card_id: '4', actor: 'agent@example.com' } })
+    Date.now = () => realNow() + 61_000
+    const opened = await worker.request('fixly.state')
+    assert.equal(polls(), before + 1)
+    assert.deepEqual([opened.projects[0].cards.length, opened.progress?.length], [0, 1])
+    await worker.emit('agent.status.changed', { workspaceId: null, paneKey: 'p', terminalId: 'term-1', state: 'done', receivedAt: 1 })
+    await worker.request('fixly.refresh')
+    assert.equal(delay, 600_000)
+  } finally {
+    globalThis.setTimeout = originalSet
+    Date.now = realNow
+  }
+})
+
+// ---- MCP status of the hosts (FX-91) and chats that lost the plugin's server (FX-90) ------
+
+/** Waits for work that a request started without waiting for it. */
+async function until(done: () => boolean | Promise<boolean>): Promise<void> {
+  for (let tries = 0; tries < 200; tries++) {
+    if (await done()) return
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.ok(false, 'timed out')
+}
+
+test('the MCP status survives a restart and follows each host without pressing check', async () => {
+  fakeFixly()
+  const cli = fakeCli()
+  let remoteChecks = 0
+  let remoteStatus = 'FIXLY-MCP Status: ✓ Connected'
+  main.useOrcaCli(async args => {
+    if (args[0] === 'worktree' && args[1] === 'list') return { worktrees: [{ id: 'wt:shop', path: '/srv/repos/acme/shop-web' }] }
+    if (args[0] === 'terminal' && args[1] === 'create') { remoteChecks++; return { terminal: { handle: 'remote' } } }
+    if (args[0] === 'terminal' && args[1] === 'read') return { terminal: { tail: remoteChecks % 2 ? ['FIXLY-MCP Claude', 'FIXLY-MCP-END']
+      : [remoteStatus, `FIXLY-MCP URL: ${ORIGIN}/mcp`, 'FIXLY-MCP-END'] } }
+    if (args[0] === 'terminal' && args[1] === 'close') return {}
+    return cli.run(args)
+  })
+  let status: 'ok' | 'missing' = 'ok'
+  let localChecks = 0
+  main.useLocalMcp({ ...mockLocal, check: async () => { localChecks++; return { status, detail: null } } })
+  const mock = connected()
+  const key = `hostChecks:${ORIGIN}`
+  const remote = `runtime:${ENV}`
+  const realNow = Date.now
+  let ahead = 0
+  Date.now = () => realNow() + ahead
+  try {
+    worker = await mountWorker(main, { host: mock })
+    const view = async (host: string) => (await worker!.request('fixly.state')).hosts.find(item => item.key === host)
+    await until(async () => Boolean(await view(remote)))
+    // Nothing runs on a host while Settings is closed.
+    assert.equal(localChecks + remoteChecks, 0)
+    assert.equal((await view('local'))?.status, 'unknown')
+    await worker.request('fixly.mcpRefresh')
+    await until(async () => (await view('local'))?.status === 'ok' && (await view(remote))?.status === 'ok')
+    assert.equal(localChecks, 1)
+    assert.equal(remoteChecks, 2)
+
+    // Asked again at once: no host is checked twice.
+    await worker.request('fixly.mcpRefresh')
+    status = 'missing'
+    remoteStatus = 'FIXLY-MCP Status: ✗ Failed to connect'
+    ahead = 5 * 60_000
+    await worker.request('fixly.mcpRefresh')
+    await until(async () => (await view('local'))?.status === 'missing')
+    assert.equal(localChecks, 2)
+    assert.equal(remoteChecks, 2)
+    ahead = 15 * 60_000
+    await worker.request('fixly.mcpRefresh')
+    await until(async () => (await view(remote))?.status === 'failed')
+    assert.equal(remoteChecks, 4)
+    await until(() => localChecks === 3)
+
+    // A restart shows the last result at once, then checks again.
+    await worker.deactivate()
+    const saved = mock.data().storage[key] as Record<string, { status: string; checkedAt: number }>
+    assert.equal(saved.local.status, 'missing')
+    assert.equal(saved[remote].status, 'failed')
+    worker = await mountWorker(main, { host: mock })
+    assert.equal((await view('local'))?.status, 'missing')
+    assert.equal((await view('local'))?.checkedAt, saved.local.checkedAt)
+    status = 'ok'
+    await worker.request('fixly.mcpRefresh')
+    await until(async () => (await view('local'))?.status === 'ok')
+    assert.ok(!JSON.stringify(mock.data().storage[key]).includes(TOKEN))
+
+    // Another server starts without this one's results.
+    const moved = await worker.request('fixly.setServer', { url: 'https://other.test' })
+    assert.equal(moved.state.hosts.find(item => item.key === 'local')?.status, 'unknown')
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('an automatic check never overlaps another action on the host, and a result for an earlier server is dropped', async () => {
+  fakeFixly()
+  let finish = () => {}
+  let running = 0
+  main.useLocalMcp({ ...mockLocal, check: () => {
+    running++
+    return new Promise(resolve => { finish = () => resolve({ status: 'ok', detail: null }) })
+  } })
+  const mock = connected()
+  worker = await mountWorker(main, { host: mock })
+  const local = async () => (await worker!.request('fixly.state')).hosts[0]
+  await worker.request('fixly.mcpRefresh')
+  await until(() => running === 1)
+  assert.equal((await local()).status, 'checking')
+  await worker.request('fixly.mcpRefresh')
+  assert.equal((await worker.request('fixly.mcpCheck', { host: 'local' })).ok, false)
+  assert.equal(running, 1)
+  await worker.request('fixly.setServer', { url: 'https://other.test' })
+  finish()
+  await until(async () => (await local()).status !== 'checking')
+  assert.equal((await local()).status, 'unknown')
+  assert.equal(mock.data().storage[`hostChecks:${ORIGIN}`], undefined)
+})
+
+test('chats that were open when Orca replaced the plugin MCP server are named until the person has read it', async () => {
+  const origin = 'https://fixly.ing'
+  fakeFixly(origin)
+  let id: string | null = 'server-1'
+  const mine = { handle: 'term_1', connected: true, agentIdentity: 'claude', title: 'FX-78 batch' }
+  let terminals: unknown[] = [mine, { handle: 'term_2', connected: false, title: 'closed chat', agentIdentity: 'claude' }, { handle: 'term_3', connected: true, title: 'shell' }]
+  main.useOrcaCli(async args => {
+    if (args[0] === 'mcp') return { servers: [{ id: 'x', name: 'fixly', pluginKey: null }, ...(id ? [{ id, name: 'fixly', pluginKey: 'hyperherox.fixly' }] : [])] }
+    if (args[0] === 'terminal' && args[1] === 'list') return { terminals }
+    if (args[0] === 'environment') return { environments: [] }
+    throw new RemoteError('unexpected')
+  })
+  const mock = host({ settings: { serverUrl: origin }, secrets: { [`token:${origin}`]: TOKEN } })
+  const stored = () => mock.data().storage.orcaMcpServer as { id: string; stale?: unknown } | undefined
+  const told = () => paramsOf(mock, 'notifications.show').filter(call => call.title === 'Fixly：已開啟的 AI 對話需要重新開啟')
+  const restart = async () => {
+    await worker?.deactivate()
+    worker = await mountWorker(main, { host: mock })
+  }
+  const stale = async () => (await worker!.request('fixly.state')).staleChats
+
+  // The first start only remembers the server; an update keeps it, so nothing is said.
+  await restart()
+  await until(() => stored()?.id === 'server-1')
+  await restart()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(await stale(), null)
+  assert.equal(told().length, 0)
+
+  // Turned off and on: a new id. Only open agent chats are named, also after the next restart.
+  id = 'server-2'
+  await restart()
+  await until(() => stored()?.id === 'server-2')
+  assert.deepEqual((await stale())?.titles, ['FX-78 batch'])
+  assert.deepEqual(told().map(call => call.body), ['FX-78 batch'])
+  await restart()
+  await until(async () => Boolean(await stale()))
+  assert.equal(told().length, 1)
+  assert.equal((await worker!.request('fixly.dismissStaleChats')).state.staleChats, null)
+  await restart()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(await stale(), null)
+
+  // Replaced with no chat open: nobody is affected.
+  id = 'server-3'
+  terminals = []
+  await restart()
+  await until(() => stored()?.id === 'server-3')
+  assert.equal(await stale(), null)
+  assert.equal(told().length, 1)
 })

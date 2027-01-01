@@ -61,6 +61,8 @@ const messages: Record<string, string> = {
   '未知的錯誤': 'Unknown error',
   '找不到這個資料夾專案的工作區，請先在 Orca 開啟它。': 'Open the folder project in Orca first.',
   '沒有可排入的卡片。': 'No cards to queue.',
+  '已停止等候新卡片並開始派工。': 'Stopped waiting for more cards. Work has started.',
+  '尚未派送，卡片仍在排隊。請核對名額與原批次工作區。': 'Not sent yet. The cards are still queued. Check the free slots and the original batch workspace.',
   '找不到這台主機。': 'Host not found.',
   '這台主機正在處理其他要求。': 'This host is busy.',
   '找不到 Orca CLI。': 'Orca CLI not found.',
@@ -152,6 +154,7 @@ export function englishMessage(text: string): string {
   }
   return text
     .replace(/^已排入 (\d+) 張卡片，最多同時 (\d+) 個 agent 處理。$/, 'Queued $1 cards. Up to $2 agents can run at once.')
+    .replace(/^已排入 (\d+) 張已開啟的卡片。到「開啟」分頁可看預計時間或立即開工。$/, 'Queued $1 open cards. See when they start, or start them now, in the Open tab.')
     .replace(/^有 (\d+) 張派送失敗，已保留在佇列。$/, '$1 failed assignments remain in the queue.')
     .replace(/^Fixly MCP 已設定，但連不上 Fixly（(.*)）。請確認這台主機能連到 (.*)。$/, (_, detail: string, origin: string) =>
       `Fixly MCP is configured but cannot connect (${englishMessage(detail)}). Check access to ${origin}.`)

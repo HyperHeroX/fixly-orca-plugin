@@ -176,6 +176,22 @@ export async function projectWorkspace(run: CliRun, environmentId: string, repoI
   return isRecord(own) ? safeText(own.id) : null
 }
 
+/** The id Orca gave the Fixly MCP server this plugin adds (`contributes.mcpServers`), or null while it has none. */
+export async function pluginMcpServer(run: CliRun): Promise<string | null> {
+  const answer = await run(['mcp', 'list', '--environment', 'local'], 20_000)
+  const servers = isRecord(answer) && Array.isArray(answer.servers) ? answer.servers : []
+  const own = servers.find((server) => isRecord(server) && server.pluginKey === 'hyperherox.fixly')
+  return isRecord(own) ? safeText(own.id, 200) : null
+}
+
+/** The titles of the agent chats open in this computer's terminals. */
+export async function openAgentChats(run: CliRun): Promise<string[]> {
+  const answer = await run(['terminal', 'list', '--environment', 'local', '--limit', '500'], 20_000)
+  if (!isRecord(answer) || !Array.isArray(answer.terminals)) throw new RemoteError('Orca CLI 的回應無法解讀。')
+  return answer.terminals.flatMap((row) =>
+    isRecord(row) && row.connected === true && typeof row.agentIdentity === 'string' ? [String(row.title || row.agentIdentity)] : [])
+}
+
 /** Opens a terminal in a remote workspace running `command`; resolves with its handle. */
 export async function startRemoteTerminal(
   run: CliRun,

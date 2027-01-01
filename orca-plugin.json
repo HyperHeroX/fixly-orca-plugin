@@ -3,7 +3,7 @@
   "id": "fixly",
   "publisher": "hyperherox",
   "name": "Fixly",
-  "version": "0.34.2",
+  "version": "0.37.0",
   "description": "不熟悉 GitHub Issues 的客戶也能在 Fixly 直接描述問題、附上截圖。啟用自動處理後，Orca 會依專案交給 Claude Code、Codex、指定 Bot 或主控 Bot 團隊修復，並在原卡片回報結果，讓客戶隨時追蹤進度。",
   "license": "Apache-2.0",
   "repository": "https://github.com/HyperHeroX/fixly-orca-plugin",
@@ -152,7 +152,7 @@
       {
         "key": "pollMinutes",
         "title": "卡片事件檢查間隔（分鐘）",
-        "description": "每隔幾分鐘檢查一次新卡片和變更。可填 1 到 1440，與 Fixly 側邊欄共用。",
+        "description": "每隔幾分鐘檢查一次新卡片和變更。AI 處理卡片時每分鐘檢查。可填 1 到 1440，與 Fixly 側邊欄共用。",
         "type": "integer",
         "default": 1,
         "minimum": 1,

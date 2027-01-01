@@ -43,6 +43,8 @@ export interface QueueCard {
   dispatched?: boolean
   /** Waiting for a free agent slot, to be started automatically. */
   queued: boolean
+  /** Queued, but holding for more new cards until this time. A new card moves it later. */
+  startsAt?: number
   sending?: boolean
   failure?: { reason: string; attempts: number; automatic: boolean }
 }
@@ -50,6 +52,11 @@ export interface QueueCard {
 /** Eligibility is independent of the card's board position. */
 export function canAssign(card: Pick<QueueCard, 'work' | 'assignee' | 'blockedReason' | 'dispatched' | 'collection'> & { queued?: boolean }): boolean {
   return !card.collection?.active && (!card.work || card.work.state === 'unassigned') && !card.assignee && !card.blockedReason && !card.dispatched && !card.queued
+}
+
+/** Cards a bulk start would hand over now, including those still holding for more arrivals. */
+export function canStart(card: QueueCard): boolean {
+  return canAssign(card) || Boolean(card.startsAt)
 }
 
 /** Explicit per-card actions only. Never used for bulk or automatic assignment. */
@@ -191,6 +198,14 @@ export interface HostView {
   label: string
   status: 'unknown' | 'checking' | 'ok' | 'failed' | 'missing' | 'other' | 'error'
   detail: string | null
+  /** When that status was found; null before the first check. */
+  checkedAt: number | null
+}
+
+/** Chats that were open when Orca replaced the plugin's Fixly MCP server: they still call the old one. */
+export type StaleChats = {
+  at: number
+  titles: string[]
 }
 
 export interface Focus {
@@ -220,6 +235,7 @@ export interface PanelState {
   /** How many agents may work on cards at once, over every project; more wait in the queue. */
   maxAgents: number
   hosts: HostView[]
+  staleChats: StaleChats | null
   /** Projects on paired remote Orca servers are listed through the `orca` CLI. */
   remoteProjects: boolean
   projects: QueueProject[]
@@ -266,6 +282,10 @@ declare module 'orca' {
     'fixly.cancelQueued': { input: { projectId: number; cardId: number }; output: Outcome }
     /** Checks whether the agents on a host have a working Fixly MCP server. */
     'fixly.mcpCheck': { input: { host: string }; output: Outcome }
+    /** Sent while Settings is open: checks the hosts whose status is old, without waiting for them. */
+    'fixly.mcpRefresh': { output: null }
+    /** The person has read which chats lost Fixly. */
+    'fixly.dismissStaleChats': { output: Outcome }
     /** Sets up the Fixly MCP server for Claude Code, Codex, Pi and Antigravity, whichever the host has, with the plugin's key. */
     'fixly.mcpSetup': { input: { host: string; origin: string }; output: Outcome }
     /** Removes only the selected host's user-scope fixly entry. */

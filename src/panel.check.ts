@@ -30,6 +30,15 @@ const twoProjects = sampleState({
 
 export default defineCheck({
   unconfigured: {},
+  linkedProject: {
+    requests: { 'fixly.state': () => sampleState({
+      projects: [
+        { ...connected.projects[0], settings: sampleSettings({ batch: true }), cards: [4, 5].map(id => (
+          { ...connected.projects[0].cards[0], id, key: `FX-${id}`, queued: true, startsAt: new Date(2027, 0, 1, 10, 30).getTime() })) },
+        { ...connected.projects[0], projectId: 3, name: 'ShopWeb', settings: sampleSettings({ batch: true }) }
+      ]
+    }) }
+  },
   retryQueue: {
     requests: { 'fixly.state': () => sampleState({
       projects: [{ ...connected.projects[0],
@@ -153,6 +162,10 @@ export default defineCheck({
   settings: {
     requests: { 'fixly.state': () => connected },
     persisted: { plugin: { settingsOpen: true } }
+  },
+  /** Orca replaced the plugin's MCP server while two chats were open. */
+  staleChats: {
+    requests: { 'fixly.state': () => sampleState({ staleChats: { at: 1_765_000_000_000, titles: ['Fixly project 5 batch cards 201 and 202', 'Fixly batch review for cards 216 and 217'] } }) }
   },
   /** A tab saved by 0.6 as 'settings' shows 待處理. */
   oldSettingsTab: {

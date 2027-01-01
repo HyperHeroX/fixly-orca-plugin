@@ -32,7 +32,7 @@ import {
 } from 'orca'
 import { EFFORTS, validModel } from './launch.ts'
 import { englishMessage } from './english.ts'
-import { canAssign, isMine, type ManualCard, DEFAULT_SERVER, validPollMinutes, DEFAULT_COLLECT_SECONDS, validCollectSeconds } from './protocol.ts'
+import { canAssign, canStart, isMine, type ManualCard, DEFAULT_SERVER, validPollMinutes, DEFAULT_COLLECT_SECONDS, validCollectSeconds } from './protocol.ts'
 import type {
   AgentName,
   BoardProgress,
@@ -187,6 +187,11 @@ function hostMcp(host: string, setup: boolean): void {
   }
 }
 
+/** Asks the worker to check hosts whose status is old. Results arrive with the next state. */
+function refreshHosts(): void {
+  if (read(settingsOpen)) void plugin.request('fixly.mcpRefresh').catch(() => undefined)
+}
+
 function openInFixly(url: string): void {
   const current = read(state)
   // Only ever open pages of the configured Fixly site.
@@ -284,12 +289,15 @@ function shownProjects(current: PanelState): { ids: Set<number> | null; note: st
 }
 
 export function setup(ctx: PanelContext): void {
+  const timer = setInterval(refreshHosts, 60_000)
   ctx.subscriptions.push(
     plugin.on('fixly.state', receiveState),
     // Orca sends the current workspace first, then each change of focus.
-    on('workspace.changed', ({ context }) => updateFocus(context?.workspaceId ?? null))
+    on('workspace.changed', ({ context }) => updateFocus(context?.workspaceId ?? null)),
+    { dispose: () => clearInterval(timer) }
   )
   void requestState()
+  refreshHosts()
 }
 
 function runLabels(): Record<RunState, { text: string; tone: 'neutral' | 'accent' | 'warning' | 'success' }> {
@@ -372,6 +380,17 @@ function ProgressActions(card: BoardProgress) {
   return ManualActions(current, project, card)
 }
 
+/** Says why a queued card has not started, so a planned wait does not look stuck. */
+function QueueReason(project: QueueProject, card: QueueCard) {
+  if (!card.queued || card.sending || card.failure || card.dispatched || card.collection?.active) return null
+  const time = card.startsAt ? new Date(card.startsAt).toLocaleTimeString(panelLocale() !== 'zh-TW' ? 'en' : 'zh-TW', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : ''
+  return <Text size="sm">{time && (project.settings.bot || !project.settings.batch)
+    ? t(`預計 ${time} 開工，可先調整設定。要立即開工，請按上方「全部交給 ${project.settings.bot ? 'Bot' : 'agent'}」。`, `Starts at about ${time}, so you can still change the settings. To start now, use Assign all above.`)
+    : time
+    ? t(`預計 ${time} 整批開工，再有新卡片會延後。要立即開工，請按上方「整批交給主 Agent」。`, `Batch starts at about ${time}. New cards push it back. To start now, use Plan batch above.`)
+    : t('等待空出名額或工作區，每次輪詢會再試。', 'Waiting for a free slot or workspace. Tries again on each poll.')}</Text>
+}
+
 function CardRow(current: PanelState, project: QueueProject, card: QueueCard, disabled: boolean) {
   const pending = read(busy) === `start:${project.projectId}:${card.id}`
   const uncertain = (card.failure && !project.settings.bot && !card.failure.automatic) ||
@@ -389,6 +408,7 @@ function CardRow(current: PanelState, project: QueueProject, card: QueueCard, di
             : card.dispatched ? <Badge tone="accent">{t('已派送', 'Dispatched')}</Badge>
             : card.failure ? <Badge tone="danger">{t('派送失敗', 'Dispatch failed')}</Badge>
             : card.collection?.active ? <Badge tone="accent">{t('看板收集中', 'Collecting on board')}</Badge>
+            : card.startsAt ? <Badge tone="accent">{project.settings.batch && !project.settings.bot ? t('等候新卡片', 'Gathering cards') : t('等候開工', 'Starting soon')}</Badge>
             : card.queued ? <Badge tone="accent">{t('排隊中', 'Queued')}</Badge> : null}
           {card.listName ? <Badge>{card.listName}</Badge> : null}
           <Text muted size="xs">{cardNumber(card.key, card.id)}</Text>
@@ -397,6 +417,7 @@ function CardRow(current: PanelState, project: QueueProject, card: QueueCard, di
           {card.comments > 0 ? <Text muted size="xs">{t(`留言 ${card.comments}`, `Comments: ${card.comments}`)}</Text> : null}
         </Row>
         {WorkInfo(card.work)}
+        {QueueReason(project, card)}
         {card.assignee ? <Text muted size="xs">{card.assignee}</Text> : null}
         {card.failure && !card.sending ? <Stack gap="xs">
           <Text size="sm">{diagnostic(card.failure.reason)}</Text>
@@ -492,7 +513,10 @@ function QueueTab(current: PanelState) {
                 {t('重試全部失敗卡片', 'Retry all failed cards')}
               </Button>
             </Row> : null}
-            {project.cards.some(canAssign) ? <Row>
+            {project.settings.autoStart && project.cards.some(canAssign) ? <Text muted size="sm">
+              {t(`有 ${project.cards.filter(canAssign).length} 張卡片沒有排入自動開工，請按下方按鈕開工。`, `${project.cards.filter(canAssign).length} cards are not queued for auto-start. Use the button below to start them.`)}
+            </Text> : null}
+            {project.cards.some(canStart) ? <Row>
               <Button
                 size="sm"
                 variant="outline"
@@ -501,8 +525,8 @@ function QueueTab(current: PanelState) {
                 onPress={() => startAll(project.projectId)}
               >
                 {project.settings.batch && !project.settings.bot
-                  ? t(`整批交給主 Agent（${project.cards.filter(canAssign).length}）`, `Plan batch (${project.cards.filter(canAssign).length})`)
-                  : t(`全部交給 ${project.settings.bot ? 'Bot' : 'agent'}（${project.cards.filter(canAssign).length}）`, `Assign all (${project.cards.filter(canAssign).length})`)}
+                  ? t(`整批交給主 Agent（${project.cards.filter(canStart).length}）`, `Plan batch (${project.cards.filter(canStart).length})`)
+                  : t(`全部交給 ${project.settings.bot ? 'Bot' : 'agent'}（${project.cards.filter(canStart).length}）`, `Assign all (${project.cards.filter(canStart).length})`)}
               </Button>
             </Row> : null}
             <Stack gap="sm">
@@ -783,6 +807,7 @@ function HostRow(host: HostView, working: boolean, hasToken: boolean) {
           <Badge tone={status.tone}>{status.text}</Badge>
         </Row>
         {host.detail ? <Text muted size="xs">{diagnostic(host.detail)}</Text> : null}
+        {host.checkedAt ? <Row gap="xs"><Text muted size="xs">{t('上次檢查', 'Last checked')}</Text><RelativeTime at={host.checkedAt} muted /></Row> : null}
         <Row gap="xs" wrap>
           <Button size="sm" variant="ghost" disabled={disabled || host.status === 'checking'} onPress={() => hostMcp(host.key, false)}>{t('檢查', 'Check')}</Button>
           <Button size="sm" disabled={disabled || host.status === 'checking'} onPress={() => { if (origin) set(setupTarget, { host: host.key, origin }) }}>{t('設定 Fixly MCP', 'Set up Fixly MCP')}</Button>
@@ -1128,6 +1153,7 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
         disabled={working || (!settings.autoStart && Boolean(botProblem(project, current)))}
         onChange={(checked) => changeProject(project.projectId, { autoStart: checked })}
       />
+      <Text muted size="sm">{t('連結 Orca 專案或開啟這個開關時，已開啟且無人認領的卡片也會一併排入。', 'Linking an Orca project or turning this on also queues the open cards nobody has claimed.')}</Text>
     </Stack>
   )
 }
@@ -1182,7 +1208,7 @@ function ProjectsTab(current: PanelState) {
 
       <Callout tone="neutral" icon="info" title={t('安全說明', 'Safety')}>
         <Stack gap="xs">
-          <Text size="sm">{t('開啟「新卡片自動交給 agent」的專案，新卡片不需要人確認就會開工；其他專案只發出通知，按下「交給 agent」才會開工作區。', 'When auto-start is on, work starts without confirmation. Otherwise you get a notification and can choose Assign to agent.')}</Text>
+          <Text size="sm">{t('開啟「新卡片自動交給 agent」的專案，連結時已開啟的卡片與新卡片都不需要人確認就會開工；其他專案只發出通知，按下「交給 agent」才會開工作區。', 'When auto-start is on, work starts without confirmation. Otherwise you get a notification and can choose Assign to agent.')}</Text>
           <Text size="sm">{t('卡片的標題與內容不會放進 agent 的指令，agent 會自行讀取並把它當成資料。', 'The launch command excludes card titles and content. Agents read them as data.')}</Text>
           <Text size="sm">{t('為卡片啟動的 agent 預設保留權限確認：Orca 若設定略過權限（例如 --dangerously-skip-permissions），外掛會移除這個參數；遠端 Orca 的專案則由外掛自己組啟動指令。', 'By default, the plugin strips permission bypass flags such as --dangerously-skip-permissions. It builds its own launch commands for remote Orca projects.')}</Text>
           <Text size="sm">{t('請在「設定」使用外掛的 API Key 設定 Fixly MCP。', 'Use the plugin API key to configure Fixly MCP under Settings.')}</Text>
@@ -1235,7 +1261,7 @@ function SettingsView(current: PanelState) {
       <Stack gap="xs">
         <Text size="sm" weight="medium">{t('卡片事件輪詢', 'Card event polling')}</Text>
         <Field label={intervalLabel}
-          description={t(`目前每 ${current.pollMinutes} 分鐘檢查一次。`, `Currently checking every ${current.pollMinutes === 1 ? 'minute' : current.pollMinutes + ' minutes'}.`)}
+          description={t(`目前每 ${current.pollMinutes} 分鐘檢查一次，AI 處理卡片時每分鐘檢查。`, `Currently checking every ${current.pollMinutes === 1 ? 'minute' : current.pollMinutes + ' minutes'}, and every minute while an agent works on a card.`)}
           error={minutes === null ? t('請輸入 1 到 1440 的整數。', 'Enter a whole number from 1 to 1440.') : undefined}>
           <Row gap="xs">
             <Input label={intervalLabel} labelHidden value={interval} invalid={minutes === null}
@@ -1311,6 +1337,7 @@ function SettingsView(current: PanelState) {
           <Button size="sm" icon="open-external" onPress={() => openInFixly(`${current.server}/account/keys`)}>{t('管理 MCP 連線', 'Manage MCP connections')}</Button>
         </Callout>
       ) : null}
+      <Text muted size="sm">{t('開著這個畫面時會自動檢查：本機約每 5 分鐘，遠端主機約每 15 分鐘。', 'Checked automatically while this view is open: this computer about every 5 minutes, remote hosts about every 15.')}</Text>
       <Text muted size="sm">{t('使用同一把 API Key。若原本只有唯讀權限，請先到 Fixly「我的 API Key」啟用 MCP 共用。只在信任的主機上設定。', 'Use the same API key. For read-only keys, first enable MCP sharing under My API keys in Fixly. Only configure trusted hosts.')}</Text>
       {current.hosts.map((host) => HostRow(host, working || serverValue !== current.serverInput, current.hasToken))}
       {current.server ? (
@@ -1361,7 +1388,7 @@ export default function Panel() {
             label={t('設定', 'Settings')}
             tooltip={opened ? t('關閉設定', 'Close settings') : t('設定：Fixly 網址、權杖與 MCP', 'Settings · Fixly URL, token and MCP')}
             variant={opened ? 'solid' : 'ghost'}
-            onPress={() => { set(confirmAction, null); set(setupTarget, null); set(pollDraft, null); set(settingsOpen, !opened) }}
+            onPress={() => { set(confirmAction, null); set(setupTarget, null); set(pollDraft, null); set(settingsOpen, !opened); refreshHosts() }}
           />
         </Row>
       </Row>
@@ -1369,6 +1396,14 @@ export default function Panel() {
       {connection.state === 'error' ? (
         <Callout tone="danger" title={t('無法連線到 Fixly', 'Cannot connect to Fixly')}>
           <Text size="sm">{connection.message ? diagnostic(connection.message) : t('請檢查網址與權杖。', 'Check your URL and token.')}</Text>
+        </Callout>
+      ) : null}
+      {current.staleChats ? (
+        <Callout tone="warning" title={t('這些 AI 對話需要重新開啟', 'Reopen these AI chats')}>
+          <Text size="sm">{t('外掛停用後再啟用，Orca 會換掉 Fixly 連線。下列對話在那之前就開著，可能無法再讀取卡片或送驗：', 'Orca replaced the Fixly connection because the plugin was turned off and on. These chats were already open and may no longer read cards or submit work:')}</Text>
+          {current.staleChats.titles.map((title, index) => <Text key={`stale-${index}`} size="sm" weight="medium">{title}</Text>)}
+          <Text size="sm">{t('請先到 Orca 的 Settings → MCP servers 登入 Fixly，再關閉原對話，在同一個工作區開新的對話。Claude Code 可在新對話輸入 /resume 接回原本的內容。', 'First sign in to Fixly under Orca Settings → MCP servers. Then close the chat and open a new one in the same workspace. In Claude Code, enter /resume in the new chat to continue the earlier conversation.')}</Text>
+          <Row><Button size="sm" variant="ghost" disabled={Boolean(read(busy))} onPress={() => void act('stale', () => plugin.request('fixly.dismissStaleChats'))}>{t('知道了', 'Got it')}</Button></Row>
         </Callout>
       ) : null}
       {message ? (

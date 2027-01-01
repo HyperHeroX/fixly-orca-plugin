@@ -497,7 +497,7 @@ test('MCP setup confirms the host and site without requesting a second credentia
   const requests: unknown[] = []
   const origin = 'https://fixly.test'
   const current = sampleState({ hasToken: true, server: origin, serverInput: origin, hosts: [
-    { key: 'local', label: '本機', status: 'unknown', detail: null }
+    { key: 'local', label: '本機', status: 'unknown', detail: null, checkedAt: null }
   ] })
   const guideHost = mockHost({ requests: {
     'fixly.state': () => current,
@@ -521,7 +521,7 @@ test('MCP setup confirms the host and site without requesting a second credentia
 test('English sidebar confirms cleanup for the selected remote host, including after forgetting credentials', async () => {
   const requests: unknown[] = []
   const current = sampleState({ hasToken: false, server: null, hosts: [
-    { key: 'runtime:env-1', label: '遠端 Orca build-box', status: 'unknown', detail: null }
+    { key: 'runtime:env-1', label: '遠端 Orca build-box', status: 'unknown', detail: null, checkedAt: null }
   ] })
   view = await mount(panel, { host: mockHost({ requests: {
     'fixly.state': () => current,
@@ -742,6 +742,53 @@ test('queue failure stays visible when bots are unavailable and can be retried o
   assert.deepEqual(view.errors, [])
 })
 
+test('a queued card says what it waits for and a gathering batch can start now', async () => {
+  const current = sampleState()
+  const project = current.projects[0]
+  project.settings.batch = true
+  const card = project.cards[0]
+  card.queued = true
+  card.startsAt = new Date(2027, 0, 1, 0, 35, 15).getTime()
+  const calls: unknown[] = []
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => current,
+    'fixly.startAll': input => {
+      calls.push(input)
+      delete card.startsAt
+      return { ok: true, state: current, message: null }
+    }
+  } }) })
+  assert.ok(view.find({ text: '等候新卡片' }))
+  assert.ok(view.find({ text: /預計 00:35 整批開工/ }))
+  await view.press({ text: '整批交給主 Agent（1）' })
+  assert.deepEqual(calls, [{ projectId: project.projectId }])
+  assert.ok(view.find({ text: '排隊中' }))
+  assert.ok(view.find({ text: /等待空出名額/ }))
+  assert.equal(view.find({ text: /整批交給主 Agent/ }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('auto-start says which open cards it left out and when per-card work starts', async () => {
+  const current = sampleState()
+  const project = current.projects[0]
+  project.settings.batch = false
+  project.settings.autoStart = true
+  const show = async () => {
+    await view?.unmount()
+    view = await mount(panel, { host: mockHost({ requests: { 'fixly.state': () => current } }) })
+    return view
+  }
+  assert.ok((await show()).find({ text: /有 1 張卡片沒有排入自動開工/ }))
+  project.cards[0].queued = true
+  project.cards[0].startsAt = new Date(2027, 0, 1, 0, 35, 15).getTime()
+  const waiting = await show()
+  assert.equal(waiting.find({ text: /沒有排入自動開工/ }), null)
+  assert.ok(waiting.find({ text: /預計 00:35 開工，可先調整設定/ }))
+  assert.ok(waiting.find({ text: '全部交給 agent（1）' }))
+  assert.deepEqual(waiting.errors, [])
+})
+
 test('uncertain batch delivery can be cancelled but never silently retried from the queue', async () => {
   const current = sampleState()
   const project = current.projects[0]
@@ -875,4 +922,51 @@ test('pilot-only panels default to English, mixed projects keep the prior langua
   assert.ok(view.find({role:'button',text:'繁中'}))
   await view.post('fixly.state', current)
   assert.ok(view.find({role:'button',text:'English'}))
+})
+
+test('host status is refreshed while Settings is open, never while it is closed', async () => {
+  const originalSet = globalThis.setInterval
+  const originalClear = globalThis.clearInterval
+  let tick = () => {}
+  let cleared = 0
+  globalThis.setInterval = ((run: () => void) => { tick = run; return 77 }) as unknown as typeof setInterval
+  globalThis.clearInterval = (id => { if (Number(id) === 77) cleared++ }) as typeof clearInterval
+  try {
+    const host = mockHost({ requests: { 'fixly.state': () => sampleState(), 'fixly.mcpRefresh': () => null } })
+    const asked = () => host.calls.filter(call => JSON.stringify(call).includes('fixly.mcpRefresh')).length
+    view = await mount(panel, { host })
+    tick()
+    assert.equal(asked(), 0)
+    await view.press({ role: 'button', label: '設定' })
+    assert.equal(asked(), 1)
+    assert.ok(view.find({ text: '上次檢查' }))
+    tick()
+    assert.equal(asked(), 2)
+    await view.press({ role: 'button', label: '關閉設定' })
+    tick()
+    assert.equal(asked(), 2)
+    await view.unmount()
+    view = undefined
+    assert.equal(cleared, 1)
+  } finally {
+    globalThis.setInterval = originalSet
+    globalThis.clearInterval = originalClear
+  }
+})
+
+test('chats that lost Fixly are named with what to do, until dismissed', async () => {
+  let current = sampleState({ staleChats: { at: 1, titles: ['FX-78 batch', 'FX-88 batch'] } })
+  const host = mockHost({ requests: {
+    'fixly.state': () => current,
+    'fixly.dismissStaleChats': () => { current = sampleState(); return { ok: true, message: null, state: current } }
+  } })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'FX-78 batch' }))
+  assert.ok(view.find({ text: 'FX-88 batch' }))
+  assert.ok(view.find({ text: /在同一個工作區開新的對話/ }))
+  await view.press({ role: 'button', text: 'English' })
+  assert.ok(view.find({ text: /open a new one in the same workspace/ }))
+  await view.press({ role: 'button', text: 'Got it' })
+  assert.equal(view.find({ text: 'FX-78 batch' }), null)
+  assert.deepEqual(view.errors, [])
 })
