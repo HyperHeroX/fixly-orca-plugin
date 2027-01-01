@@ -37,7 +37,8 @@ import {
   type CardSummary,
   type Connection,
   type EventPage,
-  type FixlyProject
+  type FixlyProject,
+  type Release
 } from './fixly.ts'
 import {
   mayAskAboutMcp,
@@ -51,7 +52,7 @@ import {
   type AgentChoice,
   type PermissionMode
 } from './launch.ts'
-import { cardUrl, mergeMarker, mergeName, mergePrompt, promptMarker, matchesMarker, workspaceName, type Finish } from './prompt.ts'
+import { cardUrl, mergeMarker, mergeName, mergePrompt, promptMarker, releaseMarker, releaseName, releasePrompt, matchesMarker, workspaceName, type Finish } from './prompt.ts'
 import { applyChange, botId, choiceOf, copySettings, defaultProjectSettings, readAllSettings } from './project-settings.ts'
 import type {
   BotOption,
@@ -64,6 +65,7 @@ import type {
   Outcome,
   PanelState,
   ProjectSettings,
+  QueueCard,
   RunState,
   RunView,
   StaleChats
@@ -99,6 +101,8 @@ export function useLocalMcp(client: LocalMcp): void {
 
 const STATUS_ITEM = 'queue'
 const FULL_REFRESH_MS = 5 * 60_000
+/** How long a batch agent may sit still with cards left before it is asked to go on. */
+const IDLE_MS = 10 * 60_000
 const MIN_BACKOFF_MS = 15_000
 const MAX_BACKOFF_MS = 5 * 60_000
 const MAX_POLL_PAGES = 5
@@ -182,8 +186,10 @@ function choiceLabel(choice: AgentChoice): string {
 }
 
 type Run = {
-  /** The done cards whose pull request this run reviews and merges. Kept beside the run that wrote the code. */
+  /** The cards whose pull request this run reviews and merges. Kept beside the run that wrote the code. */
   merge?: number[]
+  /** Set when it releases a version with those cards to production instead. */
+  release?: string
   resolved?: true
   batchId?: string
   batchLogin?: string
@@ -192,6 +198,8 @@ type Run = {
   batchState?: string
   /** 1 after the one automatic restart, 2 once a person was told it stopped again. */
   autoResumed?: number
+  /** How many cards were left when the agent, which had stopped with its terminal open, was last asked to go on. */
+  nudged?: number
   returned?: boolean
   /** Seen in review, so a later return is a new one. */
   reviewing?: true
@@ -276,7 +284,7 @@ type StartResult = { ok: boolean; message: string | null; retry: boolean; obsole
 
 const ACTIVE_STATES = new Set<RunState>(['starting', 'working', 'blocked', 'waiting'])
 
-const stopped = (run: Run) => run.merge ? 'Fixly：PR 處理已結束，請看卡片上的結果' : 'Fixly：Agent 已停止，請核對卡片交付狀態'
+const stopped = (run: Run) => run.release ? 'Fixly：發布的 agent 已結束，請看發布紀錄' : run.merge ? 'Fixly：PR 處理已結束，請看卡片上的結果' : 'Fixly：Agent 已停止，請核對卡片交付狀態'
 
 /** How people name a card: by the number the board shows, else by its id. */
 function cardName(card: { cardId: number | null; key?: string | null }): string {
@@ -287,6 +295,8 @@ const runKey = (projectId: number, cardId: number) => `${projectId}:${cardId}`
 const workspaceBranch = (projectId: number, cardId: number) => new RegExp(`(^|/)${workspaceName(projectId, cardId)}(-\\d+)?$`)
 const mergeKey = (projectId: number, cardId: number) => `merge:${projectId}:${cardId}`
 const mergesKey = (origin: string) => `merges:${origin}`
+const releasesKey = (origin: string) => `releases:${origin}`
+const submissionsKey = (origin: string) => `submissions:${origin}`
 const queueKey = (origin: string) => `queue:${origin}`
 const caughtUpKey = (origin: string) => `caughtUp:${origin}`
 const tokenKey = (origin: string) => `token:${origin}`
@@ -339,6 +349,11 @@ class FixlyWorker {
   private clearingCredentials = false
   private queue: Queued[] = []
   private merges: MergeJob[] = []
+  /** The submission of each card that was last queued for merging, so that each is merged once. */
+  private submissions: Record<string, string> = {}
+  /** Releases Fixly says nobody started, and how often each was tried here. MAX_ATTEMPTS: handed over, or given up. */
+  private wanted: Release[] = []
+  private releases: Record<string, number> = {}
   /** Cards seen unfinished. The board may be read again before the event that finished one arrives. */
   private seenOpen = new Set<string>()
   /** Projects whose cards already open were queued once. Stored, so a project linked before this existed catches up too. */
@@ -601,6 +616,9 @@ class FixlyWorker {
       this.runs = {}
       this.queue = []
       this.merges = []
+      this.submissions = {}
+      this.wanted = []
+      this.releases = {}
       this.seenOpen.clear()
       if (origin) {
         const token = await this.orca.secrets.get(tokenKey(origin)).catch(() => null)
@@ -615,6 +633,12 @@ class FixlyWorker {
         const caughtUp = await this.orca.storage.get(caughtUpKey(origin)).catch(() => null)
         this.caughtUp = new Set(Array.isArray(caughtUp) ? caughtUp.flatMap((id) => positiveId(id) ?? []) : [])
         this.merges = this.readMerges(await this.orca.storage.get(mergesKey(origin)).catch(() => null))
+        const submissions = await this.orca.storage.get(submissionsKey(origin)).catch(() => null)
+        this.submissions = Object.fromEntries(Object.entries(isRecord(submissions) ? submissions : {})
+          .flatMap(([key, value]) => typeof value === 'string' ? [[key, value]] : []))
+        const releases = await this.orca.storage.get(releasesKey(origin)).catch(() => null)
+        this.releases = Object.fromEntries(Object.entries(isRecord(releases) ? releases : {})
+          .flatMap(([key, value]) => positiveId(value) ? [[key, value as number]] : []))
       }
       if (!this.token || previousToken !== this.token) {
         this.projects = []
@@ -709,11 +733,13 @@ class FixlyWorker {
       const merge = Array.isArray(entry.merge) ? entry.merge.map(positiveId).filter((id): id is number => id !== null) : []
       runs[(merge.length ? mergeKey : runKey)(projectId, cardId)] = {
         ...(merge.length ? { merge } : {}),
+        ...(merge.length && typeof entry.release === 'string' && /^\d{1,19}$/.test(entry.release) ? { release: entry.release } : {}),
         ...(typeof entry.batchId === 'string' && /^[a-f0-9-]{36}$/.test(entry.batchId) && positiveId(entry.anchor) ? {
           batchId: entry.batchId, anchor: Number(entry.anchor),
           ...(typeof entry.batchLogin === 'string' ? { batchLogin: entry.batchLogin } : {}),
           capacity: Math.min(8, positiveId(entry.capacity) ?? 1),
           ...(positiveId(entry.autoResumed) ? { autoResumed: Number(entry.autoResumed) } : {}),
+          ...(positiveId(entry.nudged) ? { nudged: Number(entry.nudged) } : {}),
           ...(typeof entry.batchState === 'string' ? { batchState: plainText(entry.batchState, 48) } : {})
         } : {}),
         ...(entry.resolved === true ? { resolved: true as const } : {}),
@@ -887,6 +913,7 @@ class FixlyWorker {
         const firstPoll = this.cursor === null
         const answer = await pollEvents(connection, this.cursor)
         approvals = answer.approvals ?? []
+        this.wanted = answer.releases ?? []
         changed = this.absorb(answer, firstPoll) || changed
         if (answer.events.length) {
           await this.saveQueue()
@@ -1217,6 +1244,7 @@ class FixlyWorker {
     const caughtUp = this.queueBacklog(next)
     this.collect(next)
     if (JSON.stringify(this.queue) !== before) await this.saveQueue()
+    if (this.queueSubmissions(next)) await this.saveMerges()
     // After the queue: a crash between the two must not lose the cards.
     if (caughtUp) await this.orca.storage.set(caughtUpKey(connection.origin), [...this.caughtUp])
     let finished = false
@@ -1377,6 +1405,31 @@ class FixlyWorker {
   }
 
   /**
+   * With a merge branch, submitting a card is enough: its reviewer needs the merged version to try it.
+   * Reads the board instead of events, so cards submitted before the setting or during a restart count too.
+   */
+  private queueSubmissions(next: Map<number, BoardCards>): boolean {
+    let changed = false
+    for (const [projectId, board] of next) {
+      for (const card of [...board.open, ...board.progress]) {
+        if (!this.submissions[runKey(projectId, card.id)]) continue
+        delete this.submissions[runKey(projectId, card.id)]
+        changed = true
+      }
+      if (!this.mergesFor(projectId) || !this.mergeBranch(projectId)) continue
+      for (const card of board.review) {
+        const key = runKey(projectId, card.id)
+        if (!card.reviewId || this.submissions[key] === card.reviewId) continue
+        this.submissions[key] = card.reviewId
+        this.merges = this.merges.filter(job => job.projectId !== projectId || job.cardId !== card.id)
+        this.merges.push({ projectId, cardId: card.id, ...(card.key ? { key: card.key } : {}), title: card.title, attempts: 0 })
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  /**
    * A done card's pull request comes next. Agents and reviewers resolve a card;
    * a person may just drag it, which counts only for a card that was still open.
    */
@@ -1388,6 +1441,8 @@ class FixlyWorker {
     if (event.kind !== 'card_resolved' && !(event.kind === 'card_moved' && (open || (dispatched && !merged)))) return
     if (this.merges.some(job => job.projectId === projectId && job.cardId === cardId)) return
     this.seenOpen.delete(runKey(projectId, cardId))
+    // Accepted as submitted: that version was merged for its review.
+    if (merged && this.mergeBranch(projectId) && this.submissions[runKey(projectId, cardId)]) return
     this.merges.push({ projectId, cardId, ...(event.cardKey ? { key: event.cardKey } : {}), title: event.cardTitle, attempts: 0 })
   }
 
@@ -1514,7 +1569,7 @@ class FixlyWorker {
         }))
         await this.saveMcpHosts(origin, forget ? [] : cleanup.pending)
         if (forget) {
-          for (const key of [cursorKey(origin), mappingKey(origin), settingsKey(origin), runsKey(origin), watchKey(origin), queueKey(origin), caughtUpKey(origin), mergesKey(origin), hostChecksKey(origin)]) {
+          for (const key of [cursorKey(origin), mappingKey(origin), settingsKey(origin), runsKey(origin), watchKey(origin), queueKey(origin), caughtUpKey(origin), mergesKey(origin), submissionsKey(origin), hostChecksKey(origin)]) {
             await this.orca.storage.delete(key)
           }
         }
@@ -1654,6 +1709,10 @@ class FixlyWorker {
   private mergesFor(projectId: number): boolean {
     const settings = this.settingsFor(projectId)
     return settings.merge === true && !settings.bot && this.mapping[String(projectId)]?.kind === 'git'
+  }
+
+  private mergeBranch(projectId: number): string {
+    return this.projects.find(project => project.id === projectId)?.mergeBranch ?? ''
   }
 
   private async refreshBots(): Promise<boolean> {
@@ -1951,7 +2010,7 @@ class FixlyWorker {
               ...(target.hostId ? { hostId: target.hostId } : {}),
               name: workspaceName(fixlyProject, card),
               agent: settings.agent,
-              prompt: agentPrompt(connection.origin, fixlyProject, card, settings.finish, 'worktree', prompt, this.mergesFor(fixlyProject))
+              prompt: agentPrompt(connection.origin, fixlyProject, card, settings.finish, 'worktree', prompt, this.mergesFor(fixlyProject), this.mergeBranch(fixlyProject))
             })
       if ('refused' in started) {
         this.launches.delete(key)
@@ -2036,7 +2095,7 @@ class FixlyWorker {
       return { workspaceId, terminalId, environmentId }
     }
     const worktree = await createRemoteWorktree(cli, environmentId, target.orcaProjectId, name)
-    const prompt = batch ?? agentPrompt(origin, projectId, cardId, settings.finish, 'worktree', rules, this.mergesFor(projectId))
+    const prompt = batch ?? agentPrompt(origin, projectId, cardId, settings.finish, 'worktree', rules, this.mergesFor(projectId), this.mergeBranch(projectId))
     try {
       const command = remoteAgentCommand(settings.agent, prompt, settings.permissions, choiceOf(settings))
       const terminalId = await startRemoteTerminal(cli, environmentId, worktree.id, title, command)
@@ -2350,7 +2409,7 @@ class FixlyWorker {
       const batchId = prior?.batchId ?? randomUUID()
       const capacity = prior?.capacity ?? Math.min(slots, cards.length, isolation === 'folder' ? 1 : 8)
       const prompt = (project.globalPilot ? pilot : legacy).batchPrompt(connection.origin, projectId, cards.map(c => c.id), capacity,
-        settings.finish, isolation, project.aiPrompt ?? '', prior ? 'append' : 'start', this.mergesFor(projectId))
+        settings.finish, isolation, project.aiPrompt ?? '', prior ? 'append' : 'start', this.mergesFor(projectId), this.mergeBranch(projectId))
       // Persist *before* sending. On a crash only a human can clear this hold.
       const reserve = async () => {
         if (!current()) throw new Error('Settings changed')
@@ -2421,7 +2480,14 @@ class FixlyWorker {
       (canAssign(card) || isMine(card.assignee, login))
   }
 
-  /** Continues sent back cards, and restarts an unfinished batch once after its terminal was closed. */
+  /** An unfinished batch the plugin still continues by itself. */
+  private continues(run: Run): boolean {
+    const settings = this.settingsFor(run.projectId)
+    return settings.autoStart && settings.batch === true && !settings.bot && settings.agent === run.agent &&
+      (run.autoResumed ?? 0) < 2 && Date.now() - (run.finishedAt ?? run.startedAt) <= 86_400_000
+  }
+
+  /** Continues sent back cards, and an unfinished batch whose agent stopped or whose terminal was closed. */
   private async resumeClosed(): Promise<void> {
     if (this.stopped || this.authFailed || this.connection.state !== 'ok') return
     const seen = new Set<string>()
@@ -2440,14 +2506,14 @@ class FixlyWorker {
         continue
       }
       if (!run.batchId || seen.has(run.batchId) || run.submittedAt || run.resolved || run.blocked ||
-          (run.autoResumed ?? 0) > 1 || Date.now() - run.startedAt > 86_400_000 || !this.settingsFor(run.projectId).autoStart ||
+          !this.continues(run) ||
           ![...board?.open ?? [], ...board?.progress ?? []].some(c => c.id === run.cardId && this.canResume(c, this.connection.login))) continue
       seen.add(run.batchId)
-      await this.resumeBatch(run.projectId, run.cardId, run.startedAt, 'closed')
+      await this.resumeBatch(run.projectId, run.cardId, run.startedAt, 'stopped')
     }
   }
 
-  private async resumeBatch(projectId: number, cardId: number, startedAt: number, automatic?: 'closed' | 'returned'): Promise<Outcome> {
+  private async resumeBatch(projectId: number, cardId: number, startedAt: number, automatic?: 'stopped' | 'returned'): Promise<Outcome> {
     await this.settle()
     const source = this.findRun(projectId, cardId)
     const returned = automatic === 'returned'
@@ -2467,7 +2533,9 @@ class FixlyWorker {
       const destination = await this.batchDestination(source, target, cli, true)
       // A terminal that merely cannot be found may still have a writer: only a person may decide that.
       // Returned work was finished, so as with an approval it is enough that no agent runs in the workspace.
-      if (!destination || (automatic === 'closed' && !destination.closed) || (returned && !source.terminalId)) return fail()
+      // An open one gets time first: an agent may end its turn to wait for a build or a helper.
+      const idle = source.state === 'done' && Date.now() - (source.finishedAt ?? 0) >= IDLE_MS
+      if (!destination || (automatic === 'stopped' && !destination.closed && !(destination.live && idle)) || (returned && !source.terminalId)) return fail()
       const all = Object.values(this.runs)
       const batchOf = (r: Run) => r.batchId ?? runKey(r.projectId, r.cardId)
       if (all.some(r => batchOf(r) !== id && r.state !== 'done' && r.workspaceId === source.workspaceId &&
@@ -2489,13 +2557,26 @@ class FixlyWorker {
       if (!rows.includes(source)) return this.outcome(false, '原批次目前沒有可續辦的卡片。')
       const capacity = Math.min(available, source.capacity ?? 1)
       const prompt = (project.globalPilot ? pilot : legacy).batchPrompt(connection.origin, projectId, rows.map(r => r.cardId),
-        capacity, settings.finish, source.isolation, project.aiPrompt ?? '', returned ? 'returned' : 'resume', this.mergesFor(projectId))
-      if (automatic === 'closed') {
+        capacity, settings.finish, source.isolation, project.aiPrompt ?? '', returned ? 'returned' : 'resume', this.mergesFor(projectId), this.mergeBranch(projectId))
+      if (automatic === 'stopped' && destination.live) {
+        // As often as it takes, but only while fewer cards are left each time.
+        const stuck = rows.every(row => row.nudged !== undefined && rows.length >= row.nudged)
+        for (const row of stuck ? group : rows) {
+          if (stuck) row.autoResumed = 2
+          else row.nudged = rows.length
+        }
+        await this.saveRuns()
+        void this.notify(stuck ? 'Fixly：主 Agent 接續後沒有進展，請開啟工作區確認' : 'Fixly：主 Agent 停下了，已請它接續其餘卡片', project.name + ' · ' + rows.length)
+        if (stuck) return fail()
+      } else if (automatic === 'stopped') {
         const again = Boolean(source.autoResumed)
         for (const row of group) row.autoResumed = again ? 2 : 1
         await this.saveRuns()
         void this.notify(again ? 'Fixly：整批作業再次中斷，請開啟工作區確認' : 'Fixly：整批作業已關閉，正在自動續辦', rows.map(cardName).join('、'))
         if (again) return fail()
+      } else for (const row of group) {
+        delete row.autoResumed
+        delete row.nudged
       }
       // Saved before sending: an uncertain send is never repeated.
       for (const row of rows) delete row.sentBack
@@ -2524,32 +2605,75 @@ class FixlyWorker {
     }
   }
 
-  // ---- Pull requests of done cards -----------------------------------------
+  // ---- Pull requests of submitted or done cards ----------------------------
 
   private async saveMerges(): Promise<void> {
-    if (this.config.origin) await this.orca.storage.set(mergesKey(this.config.origin), this.merges.map(job => ({ ...job })))
+    if (!this.config.origin) return
+    await this.orca.storage.set(mergesKey(this.config.origin), this.merges.map(job => ({ ...job })))
+    await this.orca.storage.set(submissionsKey(this.config.origin), { ...this.submissions })
+  }
+
+  /** Cards whose work is not ready to merge. Before acceptance only a merge branch may take it. */
+  private unfinished(projectId: number): CardSummary[] {
+    const board = this.cards.get(projectId)
+    return board ? [...board.open, ...board.progress, ...(this.mergeBranch(projectId) ? [] : board.review)] : []
   }
 
   /** What a pull request still waits for. Cards of one batch share a branch, so none may be unfinished. */
   private mergeHold(job: MergeJob): string | null {
-    const board = this.cards.get(job.projectId)
     const batch = this.runs[runKey(job.projectId, job.cardId)]?.batchId
-    const open = [...board?.open ?? [], ...board?.progress ?? [], ...board?.review ?? []].filter(card =>
+    const open = this.unfinished(job.projectId).filter(card =>
       batch && this.runs[runKey(job.projectId, card.id)]?.batchId === batch)
     if (open.length) return `等同一批的 ${open.slice(0, 5).map(card => card.key ?? `#${card.id}`).join('、')} 完成。`
-    // One at a time, so each review sees the base it merges into.
-    return Object.values(this.runs).some(run => run.merge && run.projectId === job.projectId && run.state !== 'done')
-      ? '等這個專案的上一個 PR 處理完。' : null
+    return this.merging(job.projectId) ? '等這個專案的上一個 PR 處理完。' : null
+  }
+
+  /** One at a time, so each review sees the base it merges into. A release takes its turn too. */
+  private merging(projectId: number): boolean {
+    return Object.values(this.runs).some(run => run.merge && run.projectId === projectId && run.state !== 'done')
+  }
+
+  /**
+   * One fresh agent for each release somebody asked for. Fixly lets only the first agent begin,
+   * and a release that failed or whose result is unknown never comes back here.
+   */
+  private async startReleases(): Promise<void> {
+    if (this.connection.state !== 'ok' || this.needsRefresh) return
+    const before = JSON.stringify(this.releases)
+    this.releases = Object.fromEntries(Object.entries(this.releases).filter(([id]) => this.wanted.some(release => release.id === id)))
+    for (const { id, projectId, cards } of this.wanted) {
+      const connection = this.connectionInfo()
+      if (this.stopped || this.authFailed || !connection) break
+      const tried = this.releases[id] ?? 0
+      if (tried >= MAX_ATTEMPTS || !this.mergesFor(projectId) || this.merging(projectId) || this.activeCount() >= this.config.maxAgents) continue
+      const run = { projectId, cardId: cards[0], title: '發布正式版', merge: cards, release: id }
+      try {
+        const project = (await listProjects(connection)).projects.find(item => item.id === projectId)
+        if (!project || this.stopped || this.token !== connection.token || !this.mergesFor(projectId)) continue
+        await this.launchBeside(connection, project, run, releasePrompt(connection.origin, projectId, id, project.aiPrompt ?? ''),
+          releaseMarker(projectId, id), releaseName(projectId, id) + (tried ? '-' + randomUUID().slice(0, 8) : ''))
+        this.releases[id] = MAX_ATTEMPTS
+        void this.notify('Fixly：已交給 agent 發布正式版', project.name)
+      } catch (error) {
+        if (error instanceof FixlyError && error.kind === 'auth') this.failed(error)
+        this.releases[id] = tried + 1
+        this.orca.log(`release ${id} of ${projectId} not started: ${error instanceof Error ? error.message : 'unknown'}`)
+        if (tried + 1 >= MAX_ATTEMPTS) void this.notify('Fixly：無法啟動發布，請到發布紀錄取消後再試', this.projects.find(item => item.id === projectId)?.name ?? '')
+      }
+    }
+    if (JSON.stringify(this.releases) !== before && this.config.origin) await this.orca.storage.set(releasesKey(this.config.origin), { ...this.releases })
   }
 
   private async startMerges(): Promise<void> {
     if (this.connection.state !== 'ok' || this.needsRefresh) return
     const before = JSON.stringify(this.merges)
-    // A card that is on the board again was reopened. It comes back when it is done.
+    // Reopened, sent back or switched off. A card comes back once it is submitted or done again.
     this.merges = this.merges.filter(job => {
-      const board = this.cards.get(job.projectId)
-      return this.mergesFor(job.projectId) && !(board && [...board.open, ...board.progress, ...board.review].some(card => card.id === job.cardId))
+      const keep = this.mergesFor(job.projectId) && !this.unfinished(job.projectId).some(card => card.id === job.cardId)
+      if (!keep) delete this.submissions[runKey(job.projectId, job.cardId)]
+      return keep
     })
+    const unpushed: MergeJob[] = []
     for (const job of [...this.merges]) {
       const connection = this.connectionInfo()
       if (this.stopped || this.authFailed || !connection) break
@@ -2558,7 +2682,7 @@ class FixlyWorker {
       if (hold) { job.reason = hold; continue }
       if (this.activeCount() >= this.config.maxAgents) { job.reason = '等待可用的 agent 名額。'; continue }
       try {
-        await this.startMerge(connection, job)
+        await this.startMerge(connection, job, unpushed)
       } catch (error) {
         if (error instanceof FixlyError && error.kind === 'auth') this.failed(error)
         job.attempts += 1
@@ -2567,13 +2691,13 @@ class FixlyWorker {
         if (job.attempts >= MAX_ATTEMPTS) void this.notify('Fixly：PR 沒有開始，請到外掛重試', cardName(job))
       }
     }
+    if (unpushed.length) void this.notify('Fixly：找不到可合併的分支', unpushed.map(cardName).join('、'))
     if (JSON.stringify(this.merges) !== before) await this.saveMerges()
   }
 
-  private async startMerge(connection: Connection, job: MergeJob): Promise<void> {
+  private async startMerge(connection: Connection, job: MergeJob, unpushed: MergeJob[]): Promise<void> {
     const { projectId, cardId } = job
     const target = this.mapping[String(projectId)]
-    const settings = copySettings(this.settingsFor(projectId))
     const project = (await listProjects(connection)).projects.find(item => item.id === projectId)
     const source = await cardBranch(connection, projectId, cardId)
     if (!project || !source) {
@@ -2582,7 +2706,7 @@ class FixlyWorker {
       else {
         job.attempts = MAX_ATTEMPTS
         job.reason = '卡片沒有回報已推送的 GitHub 分支，無法建立 PR。'
-        void this.notify('Fixly：找不到可合併的分支', cardName(job))
+        unpushed.push(job)
       }
       return
     }
@@ -2594,11 +2718,24 @@ class FixlyWorker {
     }
     if (this.stopped || this.token !== connection.token || this.mapping[String(projectId)] !== target || !this.mergesFor(projectId)) return
     const ids = group.map(item => item.cardId)
-    const prompt = mergePrompt(connection.origin, projectId, ids, source, project.aiPrompt ?? '')
+    const prompt = mergePrompt(connection.origin, projectId, ids, source, project.aiPrompt ?? '', project.mergeBranch)
+    const name = mergeName(projectId, cardId) + (this.runs[mergeKey(projectId, cardId)] || job.attempts ? '-' + randomUUID().slice(0, 8) : '')
+    await this.launchBeside(connection, project, { projectId, cardId, ...(job.key ? { key: job.key } : {}), title: job.title, merge: ids },
+      prompt, mergeMarker(projectId, cardId), name)
+    // A crash before this repeats the job, which then finds its pull request.
+    this.merges = this.merges.filter(item => !group.includes(item))
+    void this.notify('Fixly：已交給 agent 建立並審閱 PR', group.map(cardName).join('、'))
+  }
+
+  /** Starts a fresh agent in its own worktree, beside the runs that wrote the code. */
+  private async launchBeside(connection: Connection, project: FixlyProject, job: Pick<Run, 'projectId' | 'cardId' | 'key' | 'title' | 'merge' | 'release'>,
+    prompt: string, marker: string, name: string): Promise<void> {
+    const { projectId, cardId } = job
+    const target = this.mapping[String(projectId)]
+    const settings = copySettings(this.settingsFor(projectId))
     const key = mergeKey(projectId, cardId)
-    const name = mergeName(projectId, cardId) + (this.runs[key] || job.attempts ? '-' + randomUUID().slice(0, 8) : '')
     const launch: Launch = {
-      settings, batchKey: key, marker: mergeMarker(projectId, cardId),
+      settings, batchKey: key, marker,
       branch: new RegExp(`(^|/)${name}$`), workspaceIds: new Set(), until: Date.now() + LAUNCH_WINDOW_MS
     }
     this.launches.set(key, launch)
@@ -2612,16 +2749,12 @@ class FixlyWorker {
       if ('refused' in started) throw new RemoteError(started.refused)
       launch.workspaceIds.add(started.workspaceId)
       this.runs[key] = {
-        merge: ids, projectId, cardId, ...(job.key ? { key: job.key } : {}), title: job.title,
-        workspaceId: started.workspaceId, terminalId: started.terminalId ?? null, agent: settings.agent,
+        ...job, workspaceId: started.workspaceId, terminalId: started.terminalId ?? null, agent: settings.agent,
         ...(choiceLabel(choiceOf(settings)) ? { choice: choiceLabel(choiceOf(settings)) } : {}),
         ...('environmentId' in started && typeof started.environmentId === 'string' ? { remote: { environmentId: started.environmentId } } : {}),
         state: 'starting', isolation: 'worktree', startedAt: Date.now()
       }
-      // A crash between these writes repeats the job, which then finds its pull request.
       await this.saveRuns()
-      this.merges = this.merges.filter(item => !group.includes(item))
-      void this.notify('Fixly：已交給 agent 建立並審閱 PR', group.map(cardName).join('、'))
     } catch (error) {
       this.launches.delete(key)
       throw error
@@ -2635,7 +2768,7 @@ class FixlyWorker {
     const project = positiveId(projectId), card = positiveId(cardId)
     const job = this.merges.find(item => item.projectId === project && item.cardId === card)
     const run = this.findRun(project, card, true)
-    if (!project || !card || (action !== 'retry' && action !== 'dismiss') || (!job && (action === 'dismiss' || run?.state !== 'done')))
+    if (!project || !card || (action !== 'retry' && action !== 'dismiss') || (!job && (action === 'dismiss' || run?.state !== 'done' || run.release)))
       return this.outcome(false, '卡片狀態已變更，請重新整理。')
     if (action === 'dismiss') this.merges = this.merges.filter(item => item !== job)
     else {
@@ -2654,6 +2787,7 @@ class FixlyWorker {
   }
 
   private async drainNow(): Promise<void> {
+    await this.startReleases()
     await this.startMerges()
     const deferred = new Set<Queued>()
     const notified = new Set<string>()
@@ -3061,6 +3195,9 @@ class FixlyWorker {
     if (linked.length) {
       const asks = (payload.state === 'blocked' || payload.state === 'waiting') && linked.some(row => row.state !== payload.state)
       for (const row of linked) {
+        // The time of the last stop: an agent may end many turns.
+        if (payload.state !== 'done') delete row.finishedAt
+        else if (row.state !== 'done') row.finishedAt = Date.now()
         row.state = payload.state
         if (payload.state === 'done') {
           row.batchState = 'interrupted'
@@ -3112,6 +3249,13 @@ class FixlyWorker {
     return Boolean(run && (run.state !== 'done' || (run.batchId && run.batchState !== 'resolved' && run.batchState !== 'review')))
   }
 
+  /** A batch card left over when its agent stopped, and whether the plugin goes on by itself. */
+  private interruption(projectId: number, card: CardSummary): Pick<QueueCard, 'interrupted'> {
+    const run = this.runs[runKey(projectId, card.id)]
+    if (!run?.batchId || run.state !== 'done' || run.resolved || !this.canResume(card, this.connection.login)) return {}
+    return { interrupted: this.continues(run) ? 'continues' : run.autoResumed === 2 ? 'stuck' : 'person' }
+  }
+
   private summary(): string {
     if (this.connection.state === 'error') return `Fixly：${this.connection.message ?? '連線失敗'}`
     if (this.connection.state === 'unconfigured') return `Fixly：${this.connection.message ?? '尚未設定'}`
@@ -3145,6 +3289,7 @@ class FixlyWorker {
         return {
           ...card,
           dispatched: this.activeRun(project.id, card.id),
+          ...this.interruption(project.id, card),
           url: origin ? cardUrl(origin, project.id, card.id) : '',
           queued: Boolean(queued),
           ...(queued && this.collecting(queued) ? { startsAt: queued.collectUntil } : {}),
@@ -3168,6 +3313,7 @@ class FixlyWorker {
         const listed = board?.open.find(card => card.id === run.cardId) ?? board?.progress.find(card => card.id === run.cardId)
         return {
         ...(run.merge ? { merge: run.merge } : {}),
+        ...(run.release ? { release: true as const } : {}),
         projectId: run.projectId,
         cardId: run.cardId,
         key: run.key ?? listed?.key ?? null,
@@ -3190,7 +3336,7 @@ class FixlyWorker {
         isolation: run.isolation,
         remote: Boolean(run.remote),
         startedAt: run.startedAt,
-        url: origin ? cardUrl(origin, run.projectId, run.cardId) : ''
+        url: !origin ? '' : run.release ? `${origin}/projects/${run.projectId}/releases` : cardUrl(origin, run.projectId, run.cardId)
         }
       })
     return {

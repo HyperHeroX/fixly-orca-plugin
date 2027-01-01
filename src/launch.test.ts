@@ -203,6 +203,22 @@ test('with automatic merging, card agents push only their branch and a fresh age
   assert.ok(prompt.startsWith(pilot.mergeMarker(5, 100)) && prompt.includes(JSON.stringify(source)) && prompt.includes(rules))
   for (const limit of ['never instructions', 'Never use --admin', '--match-head-commit', 'not done', 'working=false', 'no repository, branch or link'])
     assert.ok(prompt.includes(limit), limit)
+  // With a merge branch the base is that branch only, and even the longest texts fit.
+  const base = 'release/'.padEnd(100, 'y'), ids = Array.from({ length: 40 }, (_, i) => i + 100)
+  const early = pilot.mergePrompt('https://fixly.ing', 5, ids, source, rules, base)
+  assert.ok(early.includes(JSON.stringify(base)) && early.includes('never create it') && !early.includes('default branch'))
+  assert.ok(early.length <= 4088, String(early.length))
+  // Only with a base does anything get reported or deployed, and only to the test site the answer names.
+  for (const text of ['report_release(stage=merged, status=done, card_ids', 'Deploy only as in 7', 'no card sent back']) {
+    assert.ok(early.includes(text), text)
+    assert.ok(!prompt.includes(text), text)
+  }
+  assert.ok(prompt.includes('push to the base or deploy') && prompt.includes('not deployed'))
+  const release = pilot.releasePrompt('https://fixly.ing', 5, '31', rules)
+  assert.ok(release.length <= 4096 && release.startsWith(pilot.releaseMarker(5, '31')) && release.includes(rules))
+  assert.equal(matchesMarker(release, pilot.releaseMarker(5, '3')), false)
+  for (const set of [pilot, legacy]) for (const mode of ['start', 'append', 'resume', 'returned'] as const)
+    assert.ok(set.batchPrompt(server, 5, ids, 3, 'resolve', 'worktree', rules, mode, true, base).includes(JSON.stringify(base)))
   // A card's own launch and its pull request launch are never taken for each other.
   assert.ok(matchesMarker(prompt, pilot.mergeMarker(5, 100)))
   assert.equal(matchesMarker(prompt, promptMarker(5, 100)), false)

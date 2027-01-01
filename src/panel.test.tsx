@@ -891,6 +891,32 @@ test('active bot keeps the original chat and requires confirmation of interrupti
   assert.deepEqual(view.errors, [])
 })
 
+test('cards a stopped batch left over say so, with their number, the reason and one way to resume', async () => {
+  const state = sampleState()
+  const project = state.projects[0]
+  const first = project.cards[0]
+  first.dispatched = true
+  project.cards.push({ ...first, id: 5, interrupted: 'stuck' }, { ...first, id: 6 })
+  first.interrupted = 'stuck'
+  state.runs = [first.id, 5, 6].map(cardId => ({ projectId: 1, cardId, key: null, state: 'done' as const, workspaceId: 'ws', startedAt: 123,
+    agent: 'codex', choice: null, remote: false, claimed: false, title: '', isolation: 'worktree' as const, blocked: false, url: first.url,
+    batchId: 'a98285a7-8e64-4393-8a19-44dc94132d2d', batchState: 'interrupted', delivery: 'pending' as const }))
+  const resumed: unknown[] = []
+  view = await mount(panel, { host: mockHost({ requests: {
+    'fixly.state': () => state,
+    'fixly.resumeBatch': input => { resumed.push(input); return { ok: true, message: null, state } }
+  } }) })
+  assert.ok(view.summary().includes('Callout warning "主 Agent 已停下，還有 2 張卡片沒處理"'))
+  assert.ok(view.find({ text: /沒有進展/ }))
+  assert.equal(view.findAll({ text: '已中斷' }).length, 2)
+  assert.equal(view.findAll({ text: '已派送' }).length, 1)
+  assert.equal(view.findAll({ text: '續辦原批次' }).length, 1)
+  await view.press({ text: '續辦原批次' })
+  await view.press({ text: '已確認停工，接續批次' })
+  assert.deepEqual(resumed, [{ projectId: 1, cardId: first.id, startedAt: 123 }])
+  assert.deepEqual(view.errors, [])
+})
+
 test('an unavailable worker offers retry and a later push clears the warning', async () => {
   let requests = 0
   view = await mount(panel, { host: mockHost({ requests: {

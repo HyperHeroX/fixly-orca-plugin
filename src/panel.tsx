@@ -382,6 +382,22 @@ function ProgressActions(card: BoardProgress) {
   return ManualActions(current, project, card)
 }
 
+/** How many cards a stopped batch left over, why they wait, and the way on. */
+function Interrupted(current: PanelState, project: QueueProject) {
+  const left = project.cards.filter(card => card.interrupted)
+  if (!left.length) return null
+  const why = (['continues', 'stuck', 'person'] as const).filter(state => left.some(card => card.interrupted === state))
+  const runs = current.runs.filter(run => run.projectId === project.projectId && left.some(card => card.id === run.cardId))
+  const batches = runs.filter((run, index) => runs.findIndex(other => other.batchId === run.batchId) === index)
+  return <Callout tone="warning" title={t(`主 Agent 已停下，還有 ${left.length} 張卡片沒處理`, `The batch agent stopped with ${left.length} cards left`)}>
+    {why.map(state => <Text key={state} size="sm">{
+      state === 'continues' ? t('停下 10 分鐘後會自動請它接續，名額滿時會等候。', 'It is asked to go on 10 minutes after it stopped, or when a slot is free.')
+      : state === 'stuck' ? t('已請它接續過，但沒有進展，因此不再自動續辦。請開啟工作區查看原因。', 'It was asked to go on but made no progress, so this stops here. Open the workspace to see why.')
+      : t('不會自動續辦，請確認工作區後按「續辦原批次」。', 'This does not go on by itself. Check the workspace, then resume the batch.')}</Text>)}
+    {batches.map(run => <Box key={`resume-${run.batchId}`}>{BatchActions(run)}</Box>)}
+  </Callout>
+}
+
 /** Says why a queued card has not started, so a planned wait does not look stuck. */
 function QueueReason(project: QueueProject, card: QueueCard) {
   if (!card.queued || card.sending || card.failure || card.dispatched || card.collection?.active) return null
@@ -407,6 +423,7 @@ function CardRow(current: PanelState, project: QueueProject, card: QueueCard, di
           {card.assignee ? <Badge>{isMine(card.assignee, current.connection.login) ? t('已指派給我', 'Assigned to me') : t('已指派', 'Assigned')}</Badge> : null}
           {card.sending ? <Badge tone="accent">{t('派送中', 'Sending')}</Badge>
             : uncertain ? <Badge tone="warning">{t('派送待確認', 'Check delivery')}</Badge>
+            : card.interrupted ? <Badge tone="warning">{t('已中斷', 'Interrupted')}</Badge>
             : card.dispatched ? <Badge tone="accent">{t('已派送', 'Dispatched')}</Badge>
             : card.failure ? <Badge tone="danger">{t('派送失敗', 'Dispatch failed')}</Badge>
             : card.collection?.active ? <Badge tone="accent">{t('看板收集中', 'Collecting on board')}</Badge>
@@ -515,6 +532,7 @@ function QueueTab(current: PanelState) {
                 {t('重試全部失敗卡片', 'Retry all failed cards')}
               </Button>
             </Row> : null}
+            {Interrupted(current, project)}
             {project.settings.autoStart && project.cards.some(canAssign) ? <Text muted size="sm">
               {t(`有 ${project.cards.filter(canAssign).length} 張卡片沒有排入自動開工，請按下方按鈕開工。`, `${project.cards.filter(canAssign).length} cards are not queued for auto-start. Use the button below to start them.`)}
             </Text> : null}
@@ -654,7 +672,7 @@ function mergeAction(job: { projectId: number; cardId: number }, action: 'retry'
   void act('merge', () => plugin.request('fixly.merge', { projectId: job.projectId, cardId: job.cardId, action }, { timeoutMs: 120_000 }))
 }
 
-/** A done card still waiting for its pull request. */
+/** A submitted or done card still waiting for its pull request. */
 function MergeRow(job: MergeView) {
   return <Box key={`merge-${job.projectId}-${job.cardId}`} border radius="md" padding="sm">
     <Stack gap="xs">
@@ -676,19 +694,20 @@ function MergeRunRow(run: RunView) {
   const ended = run.state === 'done'
   return <Box key={`merge-run-${run.projectId}-${run.cardId}`} border radius="md" padding="sm">
     <Stack gap="xs">
-      <Text weight="medium">{[cardNumber(run.key, run.cardId), run.title].filter(Boolean).join(' · ')}</Text>
+      <Text weight="medium">{run.release ? t('發布正式版', 'Release to production') : [cardNumber(run.key, run.cardId), run.title].filter(Boolean).join(' · ')}</Text>
       <Row gap="xs" wrap align="center">
-        {ended ? <Badge tone="warning">{t('已結束，請看卡片結果', 'Ended · see the card')}</Badge>
+        {ended ? <Badge tone="warning">{run.release ? t('已結束，請看發布紀錄', 'Ended · see the releases') : t('已結束，請看卡片結果', 'Ended · see the card')}</Badge>
           : run.state === 'blocked' || run.state === 'waiting' ? <Badge tone={runLabels()[run.state].tone}>{runLabels()[run.state].text}</Badge>
-          : <Badge tone="accent">{t('審閱與合併中', 'Reviewing and merging')}</Badge>}
+          : <Badge tone="accent">{run.release ? t('發布中', 'Releasing') : t('審閱與合併中', 'Reviewing and merging')}</Badge>}
         <Text muted size="xs">{run.agent + (run.choice ? ` · ${run.choice}` : '')}</Text>
       </Row>
-      {run.merge!.length > 1 ? <Text muted size="xs">{t(`同一個 PR 共 ${run.merge!.length} 張卡片`, `${run.merge!.length} cards in one pull request`)}</Text> : null}
+      {run.release ? <Text muted size="xs">{t(`這一版共 ${run.merge!.length} 張卡片`, `${run.merge!.length} cards in this version`)}</Text>
+        : run.merge!.length > 1 ? <Text muted size="xs">{t(`同一個 PR 共 ${run.merge!.length} 張卡片`, `${run.merge!.length} cards in one pull request`)}</Text> : null}
       {DispatchInfo(run)}
       <Row gap="xs" wrap>
         <Button size="sm" icon="folder" onPress={() => void act('open', () => plugin.request('fixly.openWorkspace', { projectId: run.projectId, cardId: run.cardId, merge: true }))}>{t('開啟工作區', 'Open workspace')}</Button>
         <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(run.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button>
-        {ended ? <Button size="sm" variant="ghost" disabled={Boolean(read(busy))} onPress={() => mergeAction(run, 'retry')}>{t('再跑一次', 'Run again')}</Button> : null}
+        {ended && !run.release ? <Button size="sm" variant="ghost" disabled={Boolean(read(busy))} onPress={() => mergeAction(run, 'retry')}>{t('再跑一次', 'Run again')}</Button> : null}
         {ended ? <Button size="sm" variant="ghost" icon="close" onPress={() => void act('forget', () => plugin.request('fixly.forgetRun', { projectId: run.projectId, cardId: run.cardId, merge: true }))}>{t('移除紀錄', 'Remove from history')}</Button> : null}
       </Row>
     </Stack>
@@ -819,7 +838,7 @@ function RunsTab(work: ReturnType<typeof shownWork>) {
       {blocked.length ? <Heading level={3}>{t('受阻待確認', 'Blocked for review')} · {blocked.length}</Heading> : null}
       {blocked.length ? <Text size="xs" muted>{t('若修正完成、只剩人工驗證，請原負責人附上步驟送待驗收。已實測失敗的部分仍須修正。', 'If only human testing remains, ask the assignee to submit with test steps. Failed checks still need fixes.')}</Text> : null}
       {blocked.map(({ card, run }) => run ? RunRow(run, card) : BoardRow(card))}
-      {work.merging.length || work.merges.length ? <Heading level={3}>{t('已完成，PR 審閱與合併', 'Done · pull request review and merge')}</Heading> : null}
+      {work.merging.length || work.merges.length ? <Heading level={3}>{t('PR 審閱、合併與發布', 'Pull request review, merge and release')}</Heading> : null}
       {work.merges.map(MergeRow)}
       {work.merging.map(MergeRunRow)}
       {work.history.length ? <Heading level={3}>{t('其他派送紀錄', 'Other dispatches')}</Heading> : null}
@@ -1188,12 +1207,12 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
         </Callout>
       ) : null}
       {!settings.bot ? <Switch
-        label={t('卡片完成後自動開 PR，由另一個 AI 審閱並合併到主要分支', 'When a card is done, open a pull request, have another AI review it and merge it')}
+        label={t('自動開 PR，由另一個 AI 審閱並合併', 'Open a pull request, have another AI review it and merge it')}
         checked={settings.merge === true}
         disabled={working}
         onChange={(checked) => changeProject(project.projectId, { merge: checked })}
       /> : null}
-      {settings.merge ? <Text muted size="xs">{t('處理卡片的 agent 會推送自己的工作分支。審閱沒通過或檢查失敗時不會合併，原因寫在卡片上。合併後不會自動部署。執行 agent 的主機要先登入 GitHub CLI（gh）。', 'Card agents push their own work branch. Nothing merges if the review or a check fails, and the card says why. Merging does not deploy. Sign in to the GitHub CLI (gh) on the agent host first.')}</Text> : null}
+      {settings.merge ? <Text muted size="xs">{t('Fixly 的專案設定填了「合併目標分支」時，卡片送驗收後就合併到那個分支；沒填時，卡片完成後才合併到主要分支。處理卡片的 agent 會推送自己的工作分支。審閱沒通過或檢查失敗時不會合併，原因寫在卡片上。設定了測試站時，合併後會更新測試站。在 Fixly 按「發布正式版」後，也由這裡的 agent 執行。執行 agent 的主機要先登入 GitHub CLI（gh），部署方式寫在專案 AI 提示詞。', 'With a merge branch in the Fixly project settings, cards merge into it once submitted for review. Without one, they merge into the default branch once done. Card agents push their own work branch. Nothing merges if the review or a check fails, and the card says why. With a test site, merging also updates it. An agent here also carries out “Release to production” from Fixly. Sign in to the GitHub CLI (gh) on the agent host first, and write how to deploy in the project AI instructions.')}</Text> : null}
       {settings.bot ? <Switch
         label={t('每日請負責 Bot 唯讀巡檢待追蹤卡片', 'Daily read-only exception review by the lead bot')}
         checked={settings.dailyReview === true}

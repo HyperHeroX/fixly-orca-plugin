@@ -34,6 +34,7 @@ interface Request {
 
 interface FakeFixly {
   followups?: { id: string; projectId: number; cardId: number; marker: string }[]
+  releases?: { id: string; projectId: number; cards: string[] }[]
   returns?: { id: string; projectId: number; cardId: number; marker: string }[]
   approvals?: { id: string; projectId: number; cardId: number }[]
   received?: string[]
@@ -109,7 +110,7 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
     }
     if (body.method === 'events/poll') {
       const events = body.params.cursor === null ? [] : fake.events.splice(0)
-      return sse(body.id, { followups: body.params.fixlyFollowups ? fake.followups : undefined, returns: body.params.fixlyReturns ? fake.returns : undefined, approvals: body.params.fixlyApprovals ? fake.approvals : undefined, cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
+      return sse(body.id, { releases: body.params.fixlyReleases ? fake.releases : undefined, followups: body.params.fixlyFollowups ? fake.followups : undefined, returns: body.params.fixlyReturns ? fake.returns : undefined, approvals: body.params.fixlyApprovals ? fake.approvals : undefined, cursor: String(fake.cursor), events, hasMore: false, nextPollMs: 5000 })
     }
     if (body.params.name === 'release_card') {
       const { project_id, card_id } = body.params.arguments
@@ -132,7 +133,7 @@ function fakeFixly(origin = ORIGIN): FakeFixly {
   return fake
 }
 
-function host(options: { folder?: boolean; isolated?: boolean; settings?: Record<string, string | number>; secrets?: Record<string, string>; storage?: Record<string, any>; workspaces?: Record<string, unknown>[] } = {}) {
+function host(options: { folder?: boolean; isolated?: boolean; failCreate?: boolean; settings?: Record<string, string | number>; secrets?: Record<string, string>; storage?: Record<string, any>; workspaces?: Record<string, unknown>[] } = {}) {
   return mockHost({
     settings: { serverUrl: ORIGIN, ...options.settings },
     secrets: options.secrets ?? {},
@@ -145,7 +146,7 @@ function host(options: { folder?: boolean; isolated?: boolean; settings?: Record
         truncated: false
       },
       'workspace.list': { workspaces: options.workspaces ?? [{ id: 'folder:test', kind: 'folder', hostId: 'local', projectId: 'repo-1', path: 'E:/repo', name: 'fixly-web', branch: null }], truncated: false },
-      'workspace.create': options.isolated ? ({ name }: { name: string }) => ({ workspaceId: 'ws-' + name }) : { workspaceId: 'ws-1', terminalId: 'term-1' },
+      'workspace.create': options.failCreate ? () => { throw new Error('no disk') } : options.isolated ? ({ name }: { name: string }) => ({ workspaceId: 'ws-' + name }) : { workspaceId: 'ws-1', terminalId: 'term-1' },
       'agent.launch': { terminalId: 'term-new' },
       'workspace.open': { opened: true },
       'statusBar.update': { ok: true },
@@ -2675,6 +2676,159 @@ test('nothing is merged while the setting is off, and a description cannot name 
   assert.deepEqual(state.merges, [])
 })
 
+const submitted = (id: number, review: string) => ({ ...card(id, 'untrusted title'), reviewer: 'owner@example.com', review_id: review })
+
+test('with a merge branch, submitted cards merge into it once per submission and acceptance does not merge again', async () => {
+  const fake = fakeFixly()
+  const release = { merge_branch: 'develop', release_branch: 'main', test_url: '' }
+  Object.assign(fake.projects[0] as object, { release })
+  const mock = mergeHost()
+  fake.cards[1] = [card(4, 'a'), card(6, 'b')]
+  fake.reports = { 4: onBranch('dev/fixly-1-4'), 6: onBranch('dev/fixly-1-4') }
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.state')
+  await worker.request('fixly.startAll', { projectId: 1 })
+  assert.match(paramsOf(mock, 'workspace.create')[0].prompt, /then origin's branch "develop", where they exist[^]*once the card is submitted/)
+
+  // One of the batch is still being worked on: they share a branch, so the other waits.
+  fake.cards[1] = [submitted(4, '11'), card(6, 'b')]
+  const waiting = (await worker.request('fixly.refresh')).state
+  assert.equal(merging(mock).length, 0)
+  assert.match(waiting.merges![0].reason, /^等同一批的 #5 完成/)
+
+  // Sent back before it began: cancelled. Submitted again: once, for both.
+  fake.cards[1] = [card(4, 'a'), card(6, 'b')]
+  assert.deepEqual((await worker.request('fixly.refresh')).state.merges, [])
+  fake.cards[1] = [submitted(4, '12'), submitted(6, '13')]
+  await worker.request('fixly.refresh')
+  await worker.request('fixly.refresh')
+  assert.equal(merging(mock).length, 1)
+  assert.match(merging(mock)[0].prompt, /card_id=\[4,6\], all submitted or done\.[^]*The base is only origin's branch "develop"\. If missing, never create it/)
+  await worker.deactivate()
+
+  // The merge ended. After a restart the same submissions stay merged, also once accepted.
+  const storage = mock.data().storage
+  const runs = storage[`runs:${ORIGIN}`] as Record<string, { state: string }>
+  runs['merge:1:4'].state = 'done'
+  const second = mergeHost(storage)
+  worker = await mountWorker(main, { host: second })
+  await worker.request('fixly.refresh')
+  assert.equal(merging(second).length, 0)
+  fake.cards[1] = [submitted(6, '13')]
+  event(fake, 'card_resolved', 4)
+  await worker.request('fixly.refresh')
+  assert.equal(merging(second).length, 0)
+
+  // Returned after the merge and submitted again between two polls: the new changes merge too.
+  fake.cards[1] = [submitted(6, '14')]
+  await worker.request('fixly.refresh')
+  assert.equal(merging(second).length, 1)
+  assert.match(merging(second)[0].prompt, /card_id=\[6\]/)
+})
+
+test('cards already in review are queued when a merge branch is set, and without one they wait until done', async () => {
+  const fake = fakeFixly()
+  const mock = mergeHost()
+  fake.cards[1] = [submitted(4, '11')]
+  fake.reports = { 4: onBranch('fix/a') }
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.refresh')
+  assert.equal(merging(mock).length, 0)
+  Object.assign(fake.projects[0] as object, { release: { merge_branch: 'develop', release_branch: '', test_url: '' } })
+  await worker.request('fixly.refresh')
+  assert.equal(merging(mock).length, 1)
+  await worker.deactivate()
+
+  const other = mergeHost()
+  Object.assign(fake.projects[0] as object, { release: { merge_branch: '', release_branch: '', test_url: '' } })
+  worker = await mountWorker(main, { host: other })
+  await worker.request('fixly.refresh')
+  assert.equal(merging(other).length, 0)
+  fake.cards[1] = []
+  event(fake, 'card_resolved', 4)
+  await worker.request('fixly.refresh')
+  assert.match(merging(other)[0].prompt, /all done\.[^]*The base is the default branch\. If it contains the source, go to 7, or end/)
+})
+
+const releasing = (mock: ReturnType<typeof mockHost>) => paramsOf(mock, 'workspace.create').filter(call => call.name.startsWith('fixly-release-'))
+
+test('a release command starts one agent, once across polls and restarts, and a new command another', async () => {
+  const fake = fakeFixly()
+  Object.assign(fake.projects[0] as object, { ai_prompt: 'Deploy with make release', release: { merge_branch: 'develop', release_branch: 'main', test_url: '' } })
+  fake.cards[1] = [card(8, 'not part of it')]
+  fake.releases = [{ id: '31', projectId: 1, cards: ['4', '6'] }, { id: '32', projectId: 2, cards: ['5'] }, { id: 'x', projectId: 1, cards: ['4'] }]
+  const mock = mergeHost()
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.refresh')
+  const state = (await worker.request('fixly.refresh')).state
+  // Project 2 has no automatic merging here, so its release waits for another computer.
+  assert.deepEqual(releasing(mock).map(call => call.name), ['fixly-release-1-31'])
+  const { prompt } = releasing(mock)[0]
+  assert.match(prompt, /^\[fixly:release=1:31\][^]*project_id=1, release_id=31\.[^]*status=running\)[^]*Never deploy again after failed or unknown[^]*make release/)
+  assert.ok(!prompt.includes('untrusted title') && !prompt.includes('develop'))
+  const run = state.runs.find(item => item.release)!
+  assert.deepEqual([run.merge, run.url], [[4, 6], `${ORIGIN}/projects/1/releases`])
+  // It is not a pull request to run again.
+  assert.equal((await worker.request('fixly.merge', { projectId: 1, cardId: 4, action: 'retry' })).ok, false)
+  await worker.deactivate()
+
+  const storage = mock.data().storage
+  const second = mergeHost(storage)
+  worker = await mountWorker(main, { host: second })
+  await worker.request('fixly.refresh')
+  assert.equal(releasing(second).length, 0)
+  assert.ok((await worker.request('fixly.state')).runs.some(item => item.release))
+  await worker.deactivate()
+
+  const runs = storage[`runs:${ORIGIN}`] as Record<string, { state: string }>
+  runs['merge:1:4'].state = 'done'
+  fake.releases = [{ id: '33', projectId: 1, cards: ['4', '6'] }]
+  const third = mergeHost(storage)
+  worker = await mountWorker(main, { host: third })
+  await worker.request('fixly.refresh')
+  assert.deepEqual(releasing(third).map(call => call.name), ['fixly-release-1-33'])
+  assert.deepEqual(third.data().storage[`releases:${ORIGIN}`], { '33': 4 })
+})
+
+test('a release waits for the running merge of its project, and stops after four failed starts', async () => {
+  const fake = fakeFixly()
+  Object.assign(fake.projects[0] as object, { release: { merge_branch: 'develop', release_branch: 'main', test_url: '' } })
+  const mock = mergeHost()
+  fake.cards[1] = [submitted(4, '11')]
+  fake.reports = { 4: onBranch('fix/a') }
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.refresh')
+  assert.equal(merging(mock).length, 1)
+  fake.releases = [{ id: '31', projectId: 1, cards: ['4'] }]
+  await worker.request('fixly.refresh')
+  assert.equal(releasing(mock).length, 0)
+  await worker.deactivate()
+
+  const storage = mock.data().storage
+  ;(storage[`runs:${ORIGIN}`] as Record<string, { state: string }>)['merge:1:4'].state = 'done'
+  const broken = host({ isolated: true, settings: { maxAgents: 4 }, secrets: { [`token:${ORIGIN}`]: TOKEN }, storage, failCreate: true })
+  worker = await mountWorker(main, { host: broken })
+  for (let i = 0; i < 6; i += 1) await worker.request('fixly.refresh')
+  assert.equal(releasing(broken).length, 4)
+  assert.equal(new Set(releasing(broken).map(call => call.name)).size, 4)
+  assert.equal(paramsOf(broken, 'notifications.show').filter(call => call.title.includes('無法啟動發布')).length, 1)
+})
+
+test('submitted cards without a pushed branch are reported in one message', async () => {
+  const fake = fakeFixly()
+  Object.assign(fake.projects[0] as object, { release: { merge_branch: 'develop', release_branch: '', test_url: '' } })
+  const mock = mergeHost()
+  fake.cards[1] = [card(4, 'a'), card(6, 'b')]
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.state')
+  await worker.request('fixly.startAll', { projectId: 1 })
+  fake.cards[1] = [submitted(4, '11'), submitted(6, '12')]
+  const state = (await worker.request('fixly.refresh')).state
+  await worker.request('fixly.refresh')
+  assert.ok(state.merges!.every(job => job.failed) && state.merges!.length === 2)
+  assert.deepEqual(paramsOf(mock, 'notifications.show').filter(call => call.title.includes('找不到可合併的分支')).map(call => call.body), ['卡片 #3、卡片 #5'])
+})
+
 test('a missing branch stops and asks, and a retry starts once the branch is reported', async () => {
   const fake = fakeFixly()
   const mock = mergeHost()
@@ -3157,4 +3311,84 @@ test('chats that were open when Orca replaced the plugin MCP server are named un
   await until(() => stored()?.id === 'server-3')
   assert.equal(await stale(), null)
   assert.equal(told().length, 1)
+})
+
+const batchStatus = (terminalId: string, state: 'working' | 'done') =>
+  worker!.emit('agent.status.changed', { workspaceId: null, paneKey: 'p', terminalId, state, receivedAt: 1 })
+
+test('a batch agent that stops early goes on with the cards left, until a round brings no progress', async () => {
+  const fake = fakeFixly()
+  const orca = restartedOrca([agentTerminal('term_old')])
+  const real = Date.now
+  let minutes = 0
+  const ids = [4, 6, 7, 8, 9, 10, 11]
+  const mock = batchHost({ [`runs:${ORIGIN}`]: Object.fromEntries(ids.map(cardId => ['1:' + cardId,
+    { ...batchRun, cardId, startedAt: real(), state: 'working', batchState: 'working' }])) })
+  const poll = async () => { await worker!.request('fixly.refresh'); await new Promise(done => setTimeout(done, 30)) }
+  const notices = (text: string) => paramsOf(mock, 'notifications.show').filter(call => call.title.includes(text)).length
+  const status = async (state: 'working' | 'done') => { await batchStatus('term_old', state); await poll() }
+  try {
+    Date.now = () => real() + minutes * 60_000
+    fake.cards[1] = ids.map(id => card(id, 'open'))
+    worker = await mountWorker(main, { host: mock })
+    await poll()
+    await status('done')
+    await status('working')
+    minutes = 30
+    await poll()
+    assert.equal(orca.sent.length, 0) // It went on by itself: an early stop does not count.
+
+    // Three cards later it stops for good; of the others one is paused and one waits for a decision.
+    fake.cards[1] = [card(9, 'open'), card(11, 'open'), { ...card(10, 'held'), work: { mode: 'paused', state: 'unassigned' } },
+      { ...card(8, 'held'), work: { mode: 'decision', state: 'unassigned' } }]
+    await status('done')
+    assert.equal(orca.sent.length, 0)
+    const shown = (await worker.request('fixly.state')).projects[0].cards
+    assert.deepEqual(shown.map(c => [c.id, c.interrupted]), [[9, 'continues'], [11, 'continues'], [10, undefined], [8, undefined]])
+    minutes += 11
+    await poll()
+    await poll()
+    assert.equal(orca.sent.length, 1)
+    assert.match(orca.sent[0].join(' '), /Resume this batch[^]*card_id=\[9,11\]/)
+    assert.equal(paramsOf(mock, 'agent.launch').length, 0)
+
+    // One card fewer: it may go on once more. Then nothing moves, and a person is told once.
+    fake.cards[1] = [card(11, 'open')]
+    await status('working')
+    await status('done')
+    minutes += 11
+    await poll()
+    assert.equal(orca.sent.length, 2)
+    await status('working')
+    await status('done')
+    minutes += 11
+    await poll()
+    await poll()
+    assert.equal(orca.sent.length, 2)
+    assert.equal(notices('沒有進展'), 1)
+    assert.equal((await worker.request('fixly.state')).projects[0].cards[0].interrupted, 'stuck')
+  } finally { Date.now = real }
+})
+
+test('a stopped batch waits for a free slot, and for a person when automatic assignment is off', async () => {
+  const fake = fakeFixly()
+  const orca = restartedOrca([agentTerminal('term_old')])
+  const ended = { ...batchRun, batchState: 'interrupted', capacity: 4, startedAt: Date.now() - 3_600_000, finishedAt: Date.now() - 1_800_000 }
+  const busy = { ...ended, cardId: 6, batchId: 'b98285a7-8e64-4393-8a19-44dc94132d2d', workspaceId: 'ws-2', terminalId: 'term_busy', state: 'working', batchState: 'working' }
+  const poll = async () => { await worker!.request('fixly.refresh'); await new Promise(done => setTimeout(done, 30)) }
+  fake.cards[1] = [card(4, 'open'), card(6, 'busy')]
+  worker = await mountWorker(main, { host: batchHost({ [`runs:${ORIGIN}`]: { '1:4': ended, '1:6': busy } }) })
+  await poll()
+  assert.equal(orca.sent.length, 0)
+  await batchStatus('term_busy', 'done')
+  await poll()
+  assert.equal(orca.sent.length, 1)
+  await worker.deactivate()
+
+  fake.cards[1] = [card(4, 'open')]
+  worker = await mountWorker(main, { host: batchHost({ [`runs:${ORIGIN}`]: { '1:4': ended },
+    [`projectSettings:${ORIGIN}`]: { '1': { batch: true, autoStart: false } } }) })
+  await poll()
+  assert.equal(orca.sent.length, 1)
+  assert.equal((await worker.request('fixly.state')).projects[0].cards[0].interrupted, 'person')
 })

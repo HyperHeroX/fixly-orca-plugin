@@ -41,6 +41,8 @@ export interface QueueCard {
   assignee?: string | null
   blockedReason?: string | null
   dispatched?: boolean
+  /** Dispatched in a batch whose agent stopped before this card: goes on by itself, made no progress, or waits for a person. */
+  interrupted?: 'continues' | 'stuck' | 'person'
   /** Waiting for a free agent slot, to be started automatically. */
   queued: boolean
   /** Queued, but holding for more new cards until this time. A new card moves it later. */
@@ -91,7 +93,7 @@ export type ProjectSettings = {
   /** New cards in this project are handed to an agent without a press. */
   dailyReview?: boolean
   supervise?: boolean
-  /** When cards are done, a fresh agent opens, reviews and merges their pull request. Git projects without a bot only. */
+  /** A fresh agent opens, reviews and merges the pull request of done cards, or of submitted ones with a merge branch. Git projects without a bot only. */
   merge?: boolean
   autoStart: boolean
 }
@@ -160,8 +162,10 @@ export interface MergeView {
 }
 
 export interface RunView {
-  /** Reviews and merges the pull request of these done cards. The card itself may have its own run. */
+  /** Reviews and merges the pull request of these cards. The card itself may have its own run. */
   merge?: number[]
+  /** It releases a version with those cards to production. */
+  release?: true
   delivery?: 'review' | 'resolved' | 'pending' | 'unknown'
   batchId?: string
   batchState?: string

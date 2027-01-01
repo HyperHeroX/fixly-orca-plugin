@@ -232,6 +232,8 @@ export interface FixlyList {
 export interface FixlyProject {
   globalPilot?: boolean
   aiPrompt?: string
+  /** Where submitted work is merged before anyone accepts it. Without it, done cards merge into the default branch. */
+  mergeBranch?: string
   id: number
   name: string
   /** The account's role in the project, when Fixly gives one; null otherwise. */
@@ -248,6 +250,8 @@ export interface CardSummary {
   collection?: { id: number; active: boolean }
   work?: import('./protocol.ts').Checkpoint
   reviewer?: string | null
+  /** Identifies one submission: sent back and submitted again, a card has another. */
+  reviewId?: string
   listId: number | null
   assignee: string | null
   blockedReason: string | null
@@ -278,6 +282,11 @@ function listStage(value: unknown): FixlyList['stage'] {
   return value === 'todo' || value === 'doing' || value === 'done' ? value : null
 }
 
+/** Branch names reach agents that type git commands: no quotes, spaces or shell characters, and no option. */
+function safeBranch(value: unknown): value is string {
+  return typeof value === 'string' && /^[^\s\x00-\x1f'"`$\\;&|<>]{1,500}$/.test(value) && !value.startsWith('-')
+}
+
 export function parseProjects(value: unknown): ProjectsAnswer {
   if (!isRecord(value) || !Array.isArray(value.projects)) throw new FixlyError('protocol', 'Fixly 的專案清單格式不正確。')
   const projects: FixlyProject[] = []
@@ -292,7 +301,7 @@ export function parseProjects(value: unknown): ProjectsAnswer {
         })
       : []
     const role = plainText(item.role, 40)
-    projects.push({ id: projectId, ...(item.global_pilot === true ? { globalPilot: true } : {}), ...(typeof item.ai_prompt === 'string' && item.ai_prompt ? { aiPrompt: item.ai_prompt } : {}), name: plainText(item.name, 80) || `專案 ${projectId}`, role: role || null, lists })
+    projects.push({ id: projectId, ...(item.global_pilot === true ? { globalPilot: true } : {}), ...(typeof item.ai_prompt === 'string' && item.ai_prompt ? { aiPrompt: item.ai_prompt } : {}), ...(isRecord(item.release) && safeBranch(item.release.merge_branch) ? { mergeBranch: item.release.merge_branch } : {}), name: plainText(item.name, 80) || `專案 ${projectId}`, role: role || null, lists })
   }
   return { login: plainText(value.agent, 320), projects }
 }
@@ -323,6 +332,7 @@ export function parseCards(value: unknown): CardSummary[] {
       id: cardId,
       listId: id(item.list_id),
       ...(plainText(item.reviewer, 320) ? { reviewer: plainText(item.reviewer, 320) } : {}),
+      ...(typeof item.review_id === 'string' && /^[1-9]\d{0,18}$/.test(item.review_id) ? { reviewId: item.review_id } : {}),
       assignee: plainText(item.assignee, 320) || null,
       blockedReason: plainText(item.blocked_reason, 240) || null,
       key: cardKey(item.key),
@@ -402,8 +412,7 @@ export async function cardBranch(connection: Connection, projectId: number, card
   if (!line) return null
   try {
     const { repository, branch } = JSON.parse(line[1]) as Branch
-    return /^[\w-]+\/[\w.-]+$/.test(repository) && typeof branch === 'string' && /^[^\s\x00-\x1f'"`$\\;&|<>]{1,500}$/.test(branch) && !branch.startsWith('-')
-      ? { repository, branch } : null
+    return /^[\w-]+\/[\w.-]+$/.test(repository) && safeBranch(branch) ? { repository, branch } : null
   } catch {
     return null
   }
@@ -460,8 +469,12 @@ export async function receipt(connection: Connection, approval: Approval, status
     ? { prompt: payload.prompt, instruction: payload.instruction } : null
 }
 
+/** A release to production somebody asked for and nobody started. */
+export interface Release { id: string; projectId: number; cards: number[] }
+
 export interface EventPage {
   approvals?: Approval[]
+  releases?: Release[]
   cursor: string
   events: Activity[]
   hasMore: boolean
@@ -499,7 +512,13 @@ export function parseEventPage(value: unknown): EventPage {
       if (projectId && cardId) approvals.push({ id: item.id, projectId, cardId, marker: item.marker, ...(followup ? { followup: true as const } : {}) })
     }
   }
-  return { cursor: value.cursor, events, ...(approvals.length ? { approvals } : {}), hasMore: value.hasMore === true, nextPollMs: next }
+  const releases: Release[] = []
+  if (Array.isArray(value.releases)) for (const item of value.releases) {
+    if (!isRecord(item) || typeof item.id !== 'string' || !/^[1-9]\d{0,18}$/.test(item.id) || !Array.isArray(item.cards)) continue
+    const projectId = id(item.projectId), cards = item.cards.flatMap(card => typeof card === 'string' ? id(Number(card)) ?? [] : [])
+    if (projectId && cards.length) releases.push({ id: item.id, projectId, cards })
+  }
+  return { cursor: value.cursor, events, ...(approvals.length ? { approvals } : {}), ...(releases.length ? { releases } : {}), hasMore: value.hasMore === true, nextPollMs: next }
 }
 
 /**
@@ -508,6 +527,6 @@ export function parseEventPage(value: unknown): EventPage {
  * position and no events, so nothing that happened before is replayed.
  */
 export async function pollEvents(connection: Connection, cursor: string | null): Promise<EventPage> {
-  const result = await rpc(connection, 'events/poll', EVENT_NAME, { name: EVENT_NAME, arguments: {}, cursor, fixlyApprovals: true, fixlyReturns: true, fixlyFollowups: true })
+  const result = await rpc(connection, 'events/poll', EVENT_NAME, { name: EVENT_NAME, arguments: {}, cursor, fixlyApprovals: true, fixlyReturns: true, fixlyFollowups: true, fixlyReleases: true })
   return parseEventPage(result)
 }

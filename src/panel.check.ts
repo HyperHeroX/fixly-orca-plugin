@@ -58,6 +58,15 @@ export default defineCheck({
       ] }]
     }) }
   },
+  interruptedBatch: {
+    requests: { 'fixly.state': () => sampleState({
+      projects: [{ ...connected.projects[0], settings: sampleSettings({ batch: true }), cards: [8, 9, 10].map(id => (
+        { ...connected.projects[0].cards[0], id, key: `#${id}`, dispatched: true, interrupted: 'continues' as const })) }],
+      runs: [8, 9, 10].map(cardId => ({ projectId: 1, cardId, key: `#${cardId}`, claimed: false, blocked: false, title: '手機版按鈕太小', workspaceId: 'ws-2', agent: 'codex',
+        choice: null, state: 'done' as const, isolation: 'worktree' as const, remote: false, startedAt: 1_765_000_000_000, delivery: 'pending' as const, batchState: 'interrupted',
+        batchId: 'a98285a7-8e64-4393-8a19-44dc94132d2d', url: `https://fixly.test/projects/1/bugs/${cardId}` }))
+    }) }
+  },
   retryQueue: {
     requests: { 'fixly.state': () => sampleState({
       projects: [{ ...connected.projects[0],
