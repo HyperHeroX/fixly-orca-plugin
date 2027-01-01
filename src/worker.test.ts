@@ -136,7 +136,8 @@ function host(options: { folder?: boolean; isolated?: boolean; settings?: Record
   return mockHost({
     settings: { serverUrl: ORIGIN, ...options.settings },
     secrets: options.secrets ?? {},
-    storage: options.storage ?? {},
+    // An install whose linked projects already had their open cards queued once.
+    storage: { [`caughtUp:${ORIGIN}`]: [1, 2], ...options.storage },
     results: {
       'secrets.protection': { status: 'os-keyring' },
       'project.list': {
@@ -960,7 +961,7 @@ test('hands new cards to agents by itself, up to the agent limit', async () => {
   await worker.emit('agent.status.changed', { workspaceId: null, paneKey: 'p', terminalId: 'term-1', state: 'done', receivedAt: 2 })
   await worker.request('fixly.state')
   assert.deepEqual(paramsOf(mock, 'workspace.create').map((call) => call.name), ['fixly-1-9', 'fixly-1-10'])
-  // The old card was never queued: only new cards start by themselves.
+  // The old card had its one turn in the queue before: only new cards start by themselves now.
   assert.ok(!paramsOf(mock, 'workspace.create').some((call) => call.name === 'fixly-1-4'))
   assert.deepEqual(worker.refusals, [])
 })
@@ -1232,6 +1233,41 @@ test('linking a project queues the cards already open and hands them over once, 
     const [launch, ...more] = paramsOf(second, 'workspace.create')
     assert.equal(more.length, 0)
     assert.match(launch.prompt, /card_id=\[4,6\]/)
+  } finally { Date.now = real }
+})
+
+test('a project linked before the update queues its open cards once by itself, without linking it again', async () => {
+  const fake = fakeFixly()
+  const mapped = { '1': { orcaProjectId: 'repo-1', hostId: 'local', kind: 'git' }, '2': { orcaProjectId: 'repo-1', hostId: 'local', kind: 'git' } }
+  fake.cards[1] = Array.from({ length: 61 }, (_, i) => card(i + 1, '舊卡片'))
+  fake.cards[2] = [card(90, '自動開工已關閉')]
+  const mock = batchHost({ [`caughtUp:${ORIGIN}`]: undefined, [`mapping:${ORIGIN}`]: mapped, [`cursor:${ORIGIN}`]: '58',
+    [`projectSettings:${ORIGIN}`]: { '1': { batch: true, autoStart: true }, '2': { batch: true, autoStart: false } } })
+  const real = Date.now
+  const start = real()
+  let minutes = 0
+  try {
+    Date.now = () => start + minutes * 60_000
+    worker = await mountWorker(main, { host: mock })
+    const { projects } = await worker.request('fixly.state')
+    assert.equal(projects[0].cards.filter(c => c.queued && c.startsAt === start + 600_000).length, 61)
+    assert.ok(projects[1].cards.every(c => !c.queued))
+    assert.ok(paramsOf(mock, 'notifications.show').some(call => call.title === 'Fixly：已排入 61 張已開啟的卡片'))
+    // A card the person takes out stays out, also after a restart.
+    await worker.request('fixly.cancelQueued', { projectId: 1, cardId: 61 })
+    await worker.deactivate()
+    minutes = 11
+    const second = batchHost(mock.data().storage)
+    worker = await mountWorker(main, { host: second })
+    await worker.request('fixly.refresh')
+    await worker.request('fixly.refresh')
+    const [launch, ...more] = paramsOf(second, 'workspace.create')
+    assert.equal(more.length, 0)
+    assert.ok(launch.prompt.includes('card_id=[' + Array.from({ length: 60 }, (_, i) => i + 1).join(',') + ']'))
+    assert.ok(!paramsOf(second, 'notifications.show').some(call => /已排入/.test(call.title)))
+    // Switched on later, the other project gets its turn then.
+    const on = await worker.request('fixly.projectSettings', { projectId: 2, change: { autoStart: true } })
+    assert.ok(on.state.projects[1].cards.every(c => c.queued))
   } finally { Date.now = real }
 })
 
@@ -2854,7 +2890,7 @@ test('a released card in progress can be handed over again, and is queued by its
   assert.equal(paramsOf(manual, 'workspace.create').length, 1)
 })
 
-test('a card released on the website or before this version leaves its finished run, one still worked on does not', async () => {
+test('a card given up by its agent or before this version leaves its finished run, one still worked on does not', async () => {
   const fake = fakeFixly()
   Object.assign(fake.projects[0] as object, { lists: DOING })
   restartedOrca([])
@@ -2865,6 +2901,23 @@ test('a card released on the website or before this version leaves its finished 
   worker = await mountWorker(main, { host: mock })
   const { state } = await worker.request('fixly.refresh')
   assert.deepEqual(state.projects[0].cards.map(c => [c.id, c.dispatched, c.queued]), [[4, false, false], [6, true, false]])
+})
+
+test('a card its agent gave up can be assigned after Fixly moved it back to a to-do list', async () => {
+  const fake = fakeFixly()
+  Object.assign(fake.projects[0] as object, { lists: [{ id: 2, name: '開啟', stage: 'todo' }, ...DOING] })
+  restartedOrca([])
+  const back = (id: number) => ({ ...card(id, 'Back'), list_id: 2, assignee: null, work: { state: 'unassigned' } })
+  fake.cards[1] = [back(4), back(6)]
+  const ended = { ...batchRun, batchState: 'interrupted', autoResumed: 2 }
+  const mock = batchHost({ [`runs:${ORIGIN}`]: { '1:4': ended,
+    '1:6': { ...ended, cardId: 6, batchId: 'b98285a7-8e64-4393-8a19-44dc94132d2d' } } })
+  worker = await mountWorker(main, { host: mock })
+  await worker.request('fixly.refresh')
+  fake.events.push({ data: { kind: 'card_released', project_id: 1, card_id: '4', actor: 'agent@example.com' } })
+  const { state } = await worker.request('fixly.refresh')
+  // 6 was never claimed: its interrupted batch may still be continued.
+  assert.deepEqual(state.projects[0].cards.map(c => [c.id, c.dispatched]), [[4, false], [6, true]])
 })
 
 test('released cards stay queued through an outage, and the panel recovers on the next poll by itself', async () => {

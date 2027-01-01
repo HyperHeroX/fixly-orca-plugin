@@ -197,6 +197,8 @@ type Run = {
   reviewing?: true
   /** Sent back after review or acceptance; the original agent has not been told yet. */
   sentBack?: true
+  /** Its claim was given up. Fixly moves such a card back to a to-do list. */
+  released?: true
   submittedAt?: number
   finishedAt?: number
   // Derived only from the current board. A parked bot retains its chat and workspace.
@@ -286,6 +288,7 @@ const workspaceBranch = (projectId: number, cardId: number) => new RegExp(`(^|/)
 const mergeKey = (projectId: number, cardId: number) => `merge:${projectId}:${cardId}`
 const mergesKey = (origin: string) => `merges:${origin}`
 const queueKey = (origin: string) => `queue:${origin}`
+const caughtUpKey = (origin: string) => `caughtUp:${origin}`
 const tokenKey = (origin: string) => `token:${origin}`
 const mcpHostsKey = (origin: string) => `mcpHosts:${origin}`
 const hostChecksKey = (origin: string) => `hostChecks:${origin}`
@@ -338,8 +341,8 @@ class FixlyWorker {
   private merges: MergeJob[] = []
   /** Cards seen unfinished. The board may be read again before the event that finished one arrives. */
   private seenOpen = new Set<string>()
-  /** Projects just linked or switched to auto-start, whose open cards still have to be queued. */
-  private backlog = new Set<number>()
+  /** Projects whose cards already open were queued once. Stored, so a project linked before this existed catches up too. */
+  private caughtUp = new Set<number>()
   private batchTimer: ReturnType<typeof setTimeout> | null = null
   private queueWrites = Promise.resolve()
   private attempted = new Set<Queued>()
@@ -575,7 +578,6 @@ class FixlyWorker {
       this.config = await this.readConfig()
       const origin = this.config.origin
       if (origin !== previous) {
-        this.backlog.clear()
         this.projects = []
         this.cards.clear()
         this.cursor = null
@@ -610,6 +612,8 @@ class FixlyWorker {
         if (Object.values(this.projectSettings ?? {}).some(settings => settings.bot)) await this.refreshBots()
         this.runs = this.readRuns(await this.orca.storage.get(runsKey(origin)).catch(() => null))
         this.queue = this.readQueue(await this.orca.storage.get(queueKey(origin)).catch(() => null))
+        const caughtUp = await this.orca.storage.get(caughtUpKey(origin)).catch(() => null)
+        this.caughtUp = new Set(Array.isArray(caughtUp) ? caughtUp.flatMap((id) => positiveId(id) ?? []) : [])
         this.merges = this.readMerges(await this.orca.storage.get(mergesKey(origin)).catch(() => null))
       }
       if (!this.token || previousToken !== this.token) {
@@ -716,6 +720,7 @@ class FixlyWorker {
         ...(entry.returned === true ? { returned: true } : {}),
         ...(entry.reviewing === true ? { reviewing: true as const } : {}),
         ...(entry.sentBack === true ? { sentBack: true as const } : {}),
+        ...(entry.released === true ? { released: true as const } : {}),
         ...(typeof entry.submittedAt === 'number' ? { submittedAt: entry.submittedAt } : {}),
         ...(typeof entry.finishedAt === 'number' ? { finishedAt: entry.finishedAt } : {}),
         projectId,
@@ -1166,26 +1171,28 @@ class FixlyWorker {
     return { arrivedAt, collectUntil: arrivedAt + (this.settingsFor(projectId).collectSeconds ?? DEFAULT_COLLECT_SECONDS) * 1000 }
   }
 
-  /** Events only announce later cards, so those already open are queued here, once.
+  /** Events only announce later cards, so those already open are queued here, once per link or switch to auto-start.
    * They wait out the idle time in every dispatch mode, to let the person finish the settings.
    * A card with an earlier run stays manual, as it does for events. */
-  private queueBacklog(next: Map<number, BoardCards>): void {
-    for (const projectId of this.backlog) {
-      const board = next.get(projectId)
-      if (!board) continue
-      this.backlog.delete(projectId)
-      const settings = this.settingsFor(projectId)
-      if (!settings.autoStart) continue
+  private queueBacklog(next: Map<number, BoardCards>): boolean {
+    let changed = false
+    for (const [projectId, board] of next) {
+      if (this.caughtUp.has(projectId) || !this.settingsFor(projectId).autoStart) continue
+      this.caughtUp.add(projectId)
+      changed = true
       const added = this.enqueue(board.open
         .filter(card => canAssign({ ...card, collection: undefined }) && !this.runs[runKey(projectId, card.id)])
         .map(card => ({ projectId, cardId: card.id, ...this.idleFrom(projectId) })))
       this.orca.log(`queued ${added} open cards of project ${projectId}`)
+      if (added) void this.notify(`Fixly：已排入 ${added} 張已開啟的卡片`,
+        `${this.projects.find(p => p.id === projectId)?.name ?? projectId}：等候時間到會自動開工，可在「開啟」分頁查看或取消。`)
     }
+    return changed
   }
 
   /** Reads the board now, queues the project's open cards and says how many wait. */
   private async startBacklog(projectId: number): Promise<string | null> {
-    this.backlog.add(projectId)
+    this.caughtUp.delete(projectId)
     await this.cycling // One already running may have read the boards before this change.
     this.needsRefresh = true
     await this.cycle()
@@ -1207,9 +1214,11 @@ class FixlyWorker {
     this.cards = next
     // A later claim, review, close or block invalidates even a parked retry.
     const before = JSON.stringify(this.queue)
-    this.queueBacklog(next)
+    const caughtUp = this.queueBacklog(next)
     this.collect(next)
     if (JSON.stringify(this.queue) !== before) await this.saveQueue()
+    // After the queue: a crash between the two must not lose the cards.
+    if (caughtUp) await this.orca.storage.set(caughtUpKey(connection.origin), [...this.caughtUp])
     let finished = false
     // A task can finish without submitting any cards. Only board evidence is
     // authoritative for review. Preserve the first submission across returns.
@@ -1237,7 +1246,8 @@ class FixlyWorker {
         const run = this.runs[runKey(project, c.id)]
         if (!run) continue
         // Claimed once, then released after its agent ended: that run must not keep it from being handed over again.
-        if (run.state === 'done' && !run.botStatus && !run.sentBack && c.work && c.listId !== null && doing?.includes(c.listId) &&
+        if (run.state === 'done' && !run.botStatus && !run.sentBack && c.work &&
+            (run.released || (c.listId !== null && doing?.includes(c.listId))) &&
             canAssign({ ...c, collection: undefined })) {
           delete this.runs[runKey(project, c.id)]
           finished = true
@@ -1389,11 +1399,13 @@ class FixlyWorker {
     if (!run.key && event.cardKey) run.key = event.cardKey
     const label = `${cardName(run)}${run.title ? `「${run.title}」` : ''}`
     if (event.kind === 'card_claimed') {
+      delete run.released
       // Somebody already took the reopened card.
       delete run.resolved
       delete run.reviewing
       delete run.sentBack
     }
+    if (event.kind === 'card_released') run.released = true
     if (event.kind === 'card_resolved') {
       run.resolved = true
       delete run.sentBack
@@ -1502,7 +1514,7 @@ class FixlyWorker {
         }))
         await this.saveMcpHosts(origin, forget ? [] : cleanup.pending)
         if (forget) {
-          for (const key of [cursorKey(origin), mappingKey(origin), settingsKey(origin), runsKey(origin), watchKey(origin), queueKey(origin), mergesKey(origin), hostChecksKey(origin)]) {
+          for (const key of [cursorKey(origin), mappingKey(origin), settingsKey(origin), runsKey(origin), watchKey(origin), queueKey(origin), caughtUpKey(origin), mergesKey(origin), hostChecksKey(origin)]) {
             await this.orca.storage.delete(key)
           }
         }

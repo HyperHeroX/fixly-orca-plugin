@@ -30,7 +30,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 **Bot routing (v0.20).** In Projects, map a local or paired remote Orca project and choose Assigned bot or Bot team with a lead. Select the lead and 1–8 distinct collaborators for a team. Configure Fixly MCP on the responsible bot and enable automatic assignment when ready. Bots use their own permissions. The plugin lists local bots by ID, creates a temporary local terminal for sending the message and uses Orca CLI handoff to start a new chat on the selected bot. It closes only that sender. An assigned bot can coordinate authorized bots according to its role, with one writer per workspace at a time. In team mode, the lead asks only selected members for read-only analysis and verification and makes the changes itself. In both modes the responsible bot alone updates Fixly. This is coordinated through individual chats. No existing group room is required. Git cards are dispatched concurrently in separate worktrees. The plugin verifies the host, project ID and checkout, then gives the bot its exact workspace, path and branch to check before claiming. For a paired project, the local bot must use the selected remote environment and worktree for file operations, Git and testing. The bot uses its own Fixly MCP connection. Shared folders allow one writer. Choose 1–8 concurrent cards across projects (default 2). Tested with the Orca 1.4.317 CLI and simulated bot delivery.
 
-**Event delivery.** In **Settings → Card event polling**, enter a whole number from 1 to 1440 in **Interval (minutes)** and choose **Apply interval**. The default is one minute. The interval applies to all mapped projects and survives restarts. Use **Refresh** to check immediately. Settings also shows the MCP address and last successful poll. Without an API token no polling occurs. The first poll establishes a cursor. Since 0.37.0, linking a project that has automatic assignment on, or turning it on for a linked project, also queues its open unclaimed cards after the idle time (600 seconds by default). Cards handed over before stay available for manual assignment. A sent message is not proof of a claim. Check the bot chat and MCP access before retrying an unconfirmed handoff. Removing history never cancels a running bot.
+**Event delivery.** In **Settings → Card event polling**, enter a whole number from 1 to 1440 in **Interval (minutes)** and choose **Apply interval**. The default is one minute. The interval applies to all mapped projects and survives restarts. Use **Refresh** to check immediately. Settings also shows the MCP address and last successful poll. Without an API token no polling occurs. The first poll establishes a cursor. Since 0.37.0, linking a project that has automatic assignment on, or turning it on for a linked project, also queues its open unclaimed cards after the idle time (600 seconds by default). Since 0.38.1, a project linked before that gets the same once, when the updated plugin first reads its board, with a notification. Cards handed over before stay available for manual assignment. A sent message is not proof of a claim. Check the bot chat and MCP access before retrying an unconfirmed handoff. Removing history never cancels a running bot.
 
 **Automatic cleanup.** Before uninstalling, open **Settings**, choose **Remove token** or **Forget this server**, then **Confirm and clean up**. The plugin clears its token and checks listed local and remote hosts. It runs `claude mcp remove --scope user fixly` only for a user-scope entry matching the current Fixly MCP URL, including a manually configured match. This removes the entry and its bearer token from the active `~/.claude.json`. Other URLs and project entries are left alone. Revoke unused tokens under **My API keys** in Fixly.
 
@@ -113,7 +113,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
   - 處理卡片的 agent 可選 Claude Code、Codex、指定 Bot 或主控 Bot 群組協作。模型、思考能力與啟動權限選單只適用於 Claude Code 與 Codex。
   - agent 完成後：留言摘要（預設），或直接結案。
   - agent 的權限：自動（auto mode，建議）、每個動作都確認、沿用 Orca 的 agent 參數（會顯示警告）。
-  - 新卡片自動交給 agent。連結 Orca 專案或開啟這個開關時，已開啟且無人認領的卡片也會排入（0.37.0）。各種派工方式都先等候設定的閒置時間（預設 600 秒）再依名額開工，期間可調整 agent 或 Bot，也可立即開工。等候中變更派工方式會重新排入並重新計時。曾經派過的卡片不會自動重派。沒有排入的卡片會在「開啟」分頁註明，可按「整批交給主 Agent」或「全部交給 agent」開工。
+  - 新卡片自動交給 agent。連結 Orca 專案或開啟這個開關時，已開啟且無人認領的卡片也會排入（0.37.0）。更新前就已連結並開啟自動開工的專案，更新後第一次讀取看板時也會自動排入一次並通知您，不必重新連結（0.38.1）。各種派工方式都先等候設定的閒置時間（預設 600 秒）再依名額開工，期間可調整 agent 或 Bot，也可立即開工。等候中變更派工方式會重新排入並重新計時。曾經派過的卡片不會自動重派。沒有排入的卡片會在「開啟」分頁註明，可按「整批交給主 Agent」或「全部交給 agent」開工。
 - **共用設定**（在分頁最上方，所有專案共用）：列出遠端 Orca（SSH 主機）上的專案，以及最多同時處理的 agent 數（所有專案合計）。
 
 各專案的設定依 Fixly 網址與專案 ID 保存在外掛的儲存區（`projectSettings:<網址>`）。升級到 0.7.0 後第一次讀到專案清單時，每個既有專案都從原本的共用設定開始，所以行為不變；之後才加入的專案從預設值開始（Claude Code、agent 自己的模型與思考能力、留言摘要、auto mode、自動開工）。
@@ -128,7 +128,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 
 ### 指定 Bot 與主控 Bot 群組協作
 
-1. 在「設定」確認網址及權杖。預設向 `https://fixly.ing/mcp` 發送 `events/poll`，事件名稱為 `fixly.card.activity`。請查看上次成功輪詢時間。第一次連線只記錄起點。已開啟自動派送的專案在連結 Orca 專案時，已開啟且無人認領的卡片也會排入（0.37.0）。
+1. 在「設定」確認網址及權杖。預設向 `https://fixly.ing/mcp` 發送 `events/poll`，事件名稱為 `fixly.card.activity`。請查看上次成功輪詢時間。第一次連線只記錄起點。已開啟自動派送的專案在連結 Orca 專案時，已開啟且無人認領的卡片也會排入（0.37.0）；先前已連結的專案在更新後自動補排一次（0.38.1）。
 2. 在「專案」選擇本機專案或已配對的「遠端 Orca」專案。Bot 模式需要有 `bot list`、`orchestration send --chat new` 的 Orca CLI，開發時使用 1.4.317。若同一個專案有多個來源，請選「遠端 Orca」對應，並保持連線。
 3. 選「指定 Bot」時，負責的 Bot 可依角色及既有權限自行分工。總管可安排其他 Bot 實作、獨立審查與測試，同一工作區同一時間限一位修改。若要限定協作成員，選「主控 Bot 群組協作」，選一位主控與 1 至 8 位不同的成員。清單來自本機 Orca，以 ID 儲存，名稱變更不會改派。清單改變時按「更新清單」。
 4. 在 Orca 為認領卡片的 Bot 設定相同站台的 Fixly MCP，建議使用僅加入必要專案的開發者帳號。Bot 沿用自己的工具與權限。外掛不會把權杖、卡片標題、留言或附件寫入派送指令。
@@ -169,7 +169,7 @@ Search for Fixly in Orca or run `orca plugin install hyperherox.fixly`. Sign in 
 ### 接續自己認領的卡片
 
 - 卡片顯示「已指派給我」且沒有工作執行或排隊時，可按「繼續交給 Bot」。Bot 必須使用與外掛相同的 Fixly 帳號。認領成功前保留原負責人與列表，成功後由 Fixly 將開啟的卡片移到第一個處理中列表。批次和自動派送略過所有已指派卡片。
-- 要交給其他人時按「解除指派」並確認。這一步使用共用金鑰的 MCP 權限呼叫 `release_card`，只能解除自己的認領，卡片留在原列表。解除後卡片列在「開啟」，可立即交給 agent；已開啟自動開工時，會在閒置時間後自動重新派給 agent（0.38.0）。在 Fixly 網站解除的卡片也列在「開啟」，但要手動派工。重新派工會建立新的工作區，原工作區保留。舊版唯讀金鑰須先在「我的 API Key」啟用 MCP 共用。
+- 要交給其他人時按「解除指派」並確認。這一步使用共用金鑰的 MCP 權限呼叫 `release_card`，只能解除自己的認領。Fixly 1.24.0 起，看板上的卡片會從「處理中」移回第一個開啟階段的列表。解除後卡片在外掛列在「開啟」，可立即交給 agent；已開啟自動開工時，會在閒置時間後自動重新派給 agent（0.38.0）。代理自己放棄的卡片也列在「開啟」，但要手動派工。重新派工會建立新的工作區，原工作區保留。舊版唯讀金鑰須先在「我的 API Key」啟用 MCP 共用。
 - 有「無法處理」標記時，先到 Fixly 回覆，請發布者、PM 或管理員恢復處理。回外掛重新整理後再接續。
 - 若 Bot 意外停止，先開啟原對話確認。按「標記已中斷」並確認停止後，再回卡片按「重新派送給 Bot」。標記中斷只會結束追蹤。重新派送會建立新的對話和 Git 工作區，舊分支的未合併修改不會自動帶入。
 

@@ -341,7 +341,7 @@ function ManualActions(current: PanelState, project: QueueProject, card: QueueCa
   const disabled = Boolean(read(busy)) || current.connection.state !== 'ok'
   if (mine && read(confirmAction) === release) {
     return <Callout tone="warning" title={t('解除這張卡片的指派？', 'Release this card?')}>
-      <Text size="xs">{t('將使用共用 API Key 解除你的認領。其他人可接手，卡片留在原列表。', 'Use the shared API key to release your claim. Others can take over. The list stays the same.')}{project.settings.autoStart
+      <Text size="xs">{t('將使用共用 API Key 解除你的認領。其他人可接手，卡片會移回看板的開啟列表。', 'Use the shared API key to release your claim. Others can take over. The card goes back to the to-do list on the board.')}{project.settings.autoStart
         ? t('自動開工已開啟，等候閒置時間後會重新派給 agent。', ' Automatic assignment is on, so an agent gets it again after the idle time.') : ''}</Text>
       <Row wrap gap="xs">
         <Button size="sm" variant="ghost" onPress={() => set(confirmAction, null)}>{t('取消', 'Cancel')}</Button>
