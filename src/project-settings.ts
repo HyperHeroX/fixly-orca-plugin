@@ -89,6 +89,7 @@ export function readSettings(value: unknown): ProjectSettings {
     permissions: permissionMode(value.permissions) ?? base.permissions,
     ...(value.dailyReview === true && botRoute(value.bot)?.lead ? { dailyReview: true } : {}),
     ...(value.supervise === true && botRoute(value.bot)?.lead ? { supervise: true } : {}),
+    ...(value.merge === true && value.bot === undefined ? { merge: true } : {}),
     autoStart: typeof value.autoStart === 'boolean' ? value.autoStart : base.autoStart
   }
 }
@@ -164,6 +165,12 @@ export function applyChange(settings: ProjectSettings, change: unknown): { ok: t
     }
     if (change.supervise) next.supervise = true
     else delete next.supervise
+  }
+  if (next.bot) delete next.merge
+  if (change.merge !== undefined) {
+    if (typeof change.merge !== 'boolean' || (change.merge && next.bot)) return { ok: false, reason: '自動合併不適用於 Bot 派工。' }
+    if (change.merge) next.merge = true
+    else delete next.merge
   }
   if (change.autoStart !== undefined) {
     if (typeof change.autoStart !== 'boolean') return { ok: false, reason: '自動開工設定不正確。' }

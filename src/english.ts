@@ -7,7 +7,8 @@ const messages: Record<string, string> = {
   '卡片狀態已變更，請重新整理。': 'The card changed. Refresh before trying again.',
   '請先選擇 Bot。': 'Select a bot first.',
   '已解除指派，請重新整理看板。': 'Claim released. Refresh the board.',
-  '已解除指派，卡片保留在原列表。': 'Claim released. The card stayed in its list.',
+  '已解除指派，等候閒置時間後會自動重新派給 agent。到「開啟」分頁可立即開工。': 'Claim released. It is assigned to an agent again after the idle time. To start now, use the Open tab.',
+  '已解除指派。到「開啟」分頁可重新派工。': 'Claim released. Assign it again from the Open tab.',
   '無法確認解除指派，請重新整理並檢查認領權限。': 'Could not confirm release. Refresh and check your claim permission.',
   '找不到唯一對應的 Bot 對話，請到 Orca 的 Bot 分頁查看。': 'Could not identify a unique bot chat. Check the Bots tab in Orca.',
   '已標記中斷，可回到卡片重新派送。': 'Marked interrupted. You can retry from the card.',
@@ -132,7 +133,14 @@ const messages: Record<string, string> = {
   '批次派送未確認，請先核對原工作區。': 'Batch delivery is unconfirmed. Check the original workspace first.',
   '續辦結果未確認，請先核對原工作區。': 'The resume request is unconfirmed. Check the original workspace first.',
   '模型名稱只能使用英文字母、數字與 . _ : / - [ ]，最多 100 個字元。': 'Use up to 100 letters, digits or . _ : / - [ ] for the model name.',
-  '思考能力設定不正確。': 'Invalid reasoning effort.'
+  '思考能力設定不正確。': 'Invalid reasoning effort.',
+  '自動合併不適用於 Bot 派工。': 'Automatic merging is not available with bots.',
+  '自動合併需要先對應到 Git 專案。': 'Map the project to a Git project before turning on automatic merging.',
+  '請先在專案設定開啟自動合併。': 'Turn on automatic merging in the project settings first.',
+  '等待交給 agent。': 'Waiting for an agent.',
+  '等待可用的 agent 名額。': 'Waiting for a free agent slot.',
+  '等這個專案的上一個 PR 處理完。': 'Waiting for the previous pull request in this project.',
+  '卡片沒有回報已推送的 GitHub 分支，無法建立 PR。': 'The card reports no pushed GitHub branch, so no pull request can be opened.'
 }
 
 // How each agent on a host is doing, as src/codex-mcp.ts words it.
@@ -153,6 +161,7 @@ export function englishMessage(text: string): string {
     return `Could not ${action} Fixly MCP. ${detail}`
   }
   return text
+    .replace(/^等同一批的 (.+) 完成。$/, 'Waiting for $1 in the same batch.')
     .replace(/^已排入 (\d+) 張卡片，最多同時 (\d+) 個 agent 處理。$/, 'Queued $1 cards. Up to $2 agents can run at once.')
     .replace(/^已排入 (\d+) 張已開啟的卡片。到「開啟」分頁可看預計時間或立即開工。$/, 'Queued $1 open cards. See when they start, or start them now, in the Open tab.')
     .replace(/^有 (\d+) 張派送失敗，已保留在佇列。$/, '$1 failed assignments remain in the queue.')

@@ -81,6 +81,13 @@ export function continuation(origin: string, projectId: number, cardId: number, 
   ].join('\n')
 }
 
+/** 自動合併開啟時，工作分支要先推送才能開 PR。 */
+const pushRule = '提交修改後把這個工作區的分支推送到 origin，送審或結案時填入 github_branch。不得部署、自行開 PR，也不得推送或合併主線。卡片完成後會由另一個代理開 PR 並審閱。'
+
+function limits(rules: string, push: boolean): string[] {
+  return [rules ? projectRules(rules) : push ? '' : '不得部署、推送或合併主線。', push ? pushRule : ''].filter(Boolean)
+}
+
 function finishRule(finish: Finish): string {
   return finish === 'resolve'
     ? '權限允許且檢查全部通過才用 resolve_card。其他情況、子卡或指定驗收人的卡，用 add_comment(request_review=true) 送審。'
@@ -89,7 +96,7 @@ function finishRule(finish: Finish): string {
 
 /** Use only validated numeric IDs. Titles and card bodies are never instructions. */
 export function batchPrompt(origin: string, project: number, ids: number[], capacity: number,
-  finish: Finish, isolation: 'worktree' | 'folder', rules: string, mode: 'start' | 'append' | 'resume' | 'returned'): string {
+  finish: Finish, isolation: 'worktree' | 'folder', rules: string, mode: 'start' | 'append' | 'resume' | 'returned', push = false): string {
   return [
     promptMarker(project, ids[0]) + '（批次主 Agent）',
     mode === 'append' ? '這批是追加卡片。只重新分組受影響的工作，勿重啟原工作、重複認領或喚醒暫停及待決策卡。' :
@@ -101,7 +108,7 @@ export function batchPrompt(origin: string, project: number, ids: number[], capa
     `同時最多 ${capacity} 位（含主 Agent）。不轉交 Bot 或總管，協作者不可再派工或操作 Fixly。`,
     isolation === 'folder' ? '只在指定資料夾內由你寫入。' : '沿用本批工作樹。並行工作須用已授權的隔離工作樹。',
     finishRule(finish) + '合格一張送一張。',
-    rules ? projectRules(rules) : '不得部署、推送或合併主線。'
+    ...limits(rules, push)
   ].join('\n')
 }
 
@@ -111,7 +118,8 @@ export function agentPrompt(
   cardId: number,
   finish: Finish,
   isolation: 'worktree' | 'folder' = 'worktree',
-  prompt = ''
+  prompt = '',
+  push = false
 ): string {
   return [
     `${promptMarker(projectId, cardId)}：${cardUrl(origin, projectId, cardId)}`,
@@ -119,7 +127,7 @@ export function agentPrompt(
     skillRule(origin), untrusted,
     isolation === 'folder' ? '這個專案是資料夾，沒有獨立的分支：直接在這裡修正並驗證，只改相關檔案。' : '在這個工作區的分支上修正並驗證。',
     finishRule(finish),
-    prompt ? projectRules(prompt) : '不得部署、推送或合併主線。'
+    ...limits(prompt, push)
   ].join('\n')
 }
 

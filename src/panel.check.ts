@@ -30,6 +30,17 @@ const twoProjects = sampleState({
 
 export default defineCheck({
   unconfigured: {},
+  merging: {
+    requests: { 'fixly.state': () => sampleState({
+      projects: [{ ...connected.projects[0], cards: [], settings: sampleSettings({ merge: true }) }],
+      merges: [
+        { projectId: 1, cardId: 7, key: '#6', title: '匯出報表時日期錯一天', reason: '等同一批的 #7 完成。', failed: false },
+        { projectId: 1, cardId: 9, key: '#8', title: '登入頁的說明連結失效', reason: '卡片沒有回報已推送的 GitHub 分支，無法建立 PR。', failed: true }
+      ],
+      runs: [{ merge: [4, 6], projectId: 1, cardId: 4, key: '#3', claimed: true, blocked: false, title: '手機版按鈕太小', workspaceId: 'ws-2', agent: 'claude',
+        choice: null, state: 'working', isolation: 'worktree', remote: false, startedAt: 1_765_000_000_000, delivery: 'resolved', url: 'https://fixly.test/projects/1/bugs/4' }]
+    }) }
+  },
   linkedProject: {
     requests: { 'fixly.state': () => sampleState({
       projects: [
@@ -37,6 +48,14 @@ export default defineCheck({
           { ...connected.projects[0].cards[0], id, key: `FX-${id}`, queued: true, startsAt: new Date(2027, 0, 1, 10, 30).getTime() })) },
         { ...connected.projects[0], projectId: 3, name: 'ShopWeb', settings: sampleSettings({ batch: true }) }
       ]
+    }) }
+  },
+  releasedCards: {
+    requests: { 'fixly.state': () => sampleState({
+      projects: [{ ...connected.projects[0], settings: sampleSettings({ batch: true }), cards: [
+        { ...connected.projects[0].cards[0], listName: '處理中', queued: true, startsAt: new Date(2027, 0, 1, 10, 30).getTime() },
+        { ...connected.projects[0].cards[0], id: 5, key: '#4', title: '登入後沒有回到原頁', listName: '處理中' }
+      ] }]
     }) }
   },
   retryQueue: {

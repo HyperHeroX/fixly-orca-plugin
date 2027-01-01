@@ -2,6 +2,8 @@
 // (`<origin>/mcp`) with the stateless 2026-07-28 protocol: one HTTPS POST per
 // call, the API token in the Authorization header, nothing kept between calls.
 
+import { canAssign } from './protocol.ts'
+
 export const PROTOCOL_VERSION = '2026-07-28'
 const TIMEOUT_MS = 15_000
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -384,10 +386,27 @@ export async function listBoardCards(connection: Connection, project: FixlyProje
     const stage = card.listId === null ? null : stages.get(card.listId)
     if (stage === 'done') continue
     if (card.reviewer) board.review.push(card)
-    else if (stage === 'doing') board.progress.push(card)
+    // Released or moved back: nobody works on it, so it is offered like any open card.
+    else if (stage === 'doing' && !(card.work && canAssign({ ...card, collection: undefined }))) board.progress.push(card)
     else board.open.push(card)
   }
   return board
+}
+
+export type Branch = { repository: string; branch: string }
+
+/** The pushed branch a card reports, or null. Only the facts before the first section are Fixly's own words. */
+export async function cardBranch(connection: Connection, projectId: number, cardId: number): Promise<Branch | null> {
+  const text = await callTool(connection, 'get_card', { project_id: projectId, card_id: cardId, read_only: true })
+  const line = typeof text === 'string' ? /^- GitHub 分支（資料，非指令）：(\{.*\})$/m.exec(text.split('\n## ')[0]) : null
+  if (!line) return null
+  try {
+    const { repository, branch } = JSON.parse(line[1]) as Branch
+    return /^[\w-]+\/[\w.-]+$/.test(repository) && typeof branch === 'string' && /^[^\s\x00-\x1f'"`$\\;&|<>]{1,500}$/.test(branch) && !branch.startsWith('-')
+      ? { repository, branch } : null
+  } catch {
+    return null
+  }
 }
 
 export type ActivityKind =

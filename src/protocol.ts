@@ -91,6 +91,8 @@ export type ProjectSettings = {
   /** New cards in this project are handed to an agent without a press. */
   dailyReview?: boolean
   supervise?: boolean
+  /** When cards are done, a fresh agent opens, reviews and merges their pull request. Git projects without a bot only. */
+  merge?: boolean
   autoStart: boolean
 }
 
@@ -108,6 +110,7 @@ export interface ProjectSettingsChange {
   permissions?: PermissionSetting
   dailyReview?: boolean
   supervise?: boolean
+  merge?: boolean
   autoStart?: boolean
 }
 
@@ -144,7 +147,21 @@ export interface QueueProject {
 /** `worktree`: a new branch and worktree in a Git project; `folder`: the agent works in a folder project as is. */
 export type Isolation = 'worktree' | 'folder'
 
+/** A finished card whose pull request has not been handed to an agent yet. */
+export interface MergeView {
+  projectId: number
+  cardId: number
+  key: string | null
+  title: string
+  /** Why it still waits. */
+  reason: string
+  /** It no longer retries by itself. */
+  failed: boolean
+}
+
 export interface RunView {
+  /** Reviews and merges the pull request of these done cards. The card itself may have its own run. */
+  merge?: number[]
   delivery?: 'review' | 'resolved' | 'pending' | 'unknown'
   batchId?: string
   batchState?: string
@@ -242,6 +259,7 @@ export interface PanelState {
   orcaProjects: OrcaProjectOption[]
   review?: BoardProgress[]
   progress?: BoardProgress[]
+  merges?: MergeView[]
   runs: RunView[]
 }
 
@@ -290,8 +308,10 @@ declare module 'orca' {
     'fixly.mcpSetup': { input: { host: string; origin: string }; output: Outcome }
     /** Removes only the selected host's user-scope fixly entry. */
     'fixly.mcpRemove': { input: { host: string }; output: Outcome }
-    'fixly.openWorkspace': { input: { projectId: number; cardId: number }; output: Outcome }
-    'fixly.forgetRun': { input: { projectId: number; cardId: number }; output: Outcome }
+    'fixly.openWorkspace': { input: { projectId: number; cardId: number; merge?: boolean }; output: Outcome }
+    'fixly.forgetRun': { input: { projectId: number; cardId: number; merge?: boolean }; output: Outcome }
+    /** Hands a waiting, failed or finished pull request job to an agent again, or drops a waiting one. */
+    'fixly.merge': { input: { projectId: number; cardId: number; action: 'retry' | 'dismiss' }; output: Outcome }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel whenever anything it shows changes. */

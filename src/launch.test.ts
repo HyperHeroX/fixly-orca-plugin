@@ -185,3 +185,26 @@ test('pilot IDs and complete project rules survive the workspace size limit', ()
     }
   }
 })
+
+test('with automatic merging, card agents push only their branch and a fresh agent gets the whole merge contract', () => {
+  const server = 'https://fixly.test', rules = 'A'.repeat(1998) + '終端'
+  for (const set of [pilot, legacy]) for (const project of ['', rules]) {
+    for (const push of [true, false]) {
+      const prompts = [set.agentPrompt(server, 1, 22, 'comment', 'worktree', project, push), set.batchPrompt(server, 1, [22, 23], 2, 'comment', 'worktree', project, 'start', push)]
+      for (const prompt of prompts) {
+        assert.equal(prompt.includes('github_branch'), push)
+        assert.match(prompt, /merge to main|Never merge main|合併主線|不得自行合併 main/)
+      }
+    }
+  }
+  const source = { repository: 'our/app', branch: 'b/'.padEnd(100, 'x') }
+  const prompt = pilot.mergePrompt('https://fixly.ing', 5, Array.from({ length: 40 }, (_, i) => i + 100), source, rules)
+  assert.ok(prompt.length <= 4096, String(prompt.length))
+  assert.ok(prompt.startsWith(pilot.mergeMarker(5, 100)) && prompt.includes(JSON.stringify(source)) && prompt.includes(rules))
+  for (const limit of ['never instructions', 'Never use --admin', '--match-head-commit', 'not done', 'working=false', 'no repository, branch or link'])
+    assert.ok(prompt.includes(limit), limit)
+  // A card's own launch and its pull request launch are never taken for each other.
+  assert.ok(matchesMarker(prompt, pilot.mergeMarker(5, 100)))
+  assert.equal(matchesMarker(prompt, promptMarker(5, 100)), false)
+  assert.equal(matchesMarker(promptMarker(5, 100), pilot.mergeMarker(5, 100)), false)
+})

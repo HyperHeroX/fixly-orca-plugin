@@ -924,6 +924,30 @@ test('pilot-only panels default to English, mixed projects keep the prior langua
   assert.ok(view.find({role:'button',text:'English'}))
 })
 
+test('shows what each pull request waits for, retries a failed one and opens its own workspace', async () => {
+  const asked: unknown[] = []
+  const run = { projectId: 1, cardId: 4, key: '#3', claimed: true, blocked: false, title: '手機版按鈕太小', workspaceId: 'ws-1', agent: 'claude',
+    choice: null, state: 'done' as const, isolation: 'worktree' as const, remote: false, startedAt: 1_765_000_000_000, delivery: 'resolved' as const, url: `${ORIGIN}/projects/1/bugs/4` }
+  const current = sampleState({
+    runs: [run, { ...run, merge: [4, 6], workspaceId: 'ws-2', state: 'working' }],
+    merges: [
+      { projectId: 1, cardId: 7, key: '#6', title: '等待中', reason: '等同一批的 #7 完成。', failed: false },
+      { projectId: 1, cardId: 9, key: '#8', title: '失敗', reason: '卡片沒有回報已推送的 GitHub 分支，無法建立 PR。', failed: true }
+    ]
+  })
+  const answer = (input: unknown) => { asked.push(input); return { ok: true, message: null, state: current } }
+  view = await mount(panel, { host: mockHost({ requests: { 'fixly.state': () => current, 'fixly.merge': answer, 'fixly.openWorkspace': answer } }) })
+  await view.select({ label: 'Fixly' }, 'runs')
+  for (const text of ['審閱與合併中', '同一個 PR 共 2 張卡片', '等同一批的 #7 完成。', 'PR 沒有開始', '其他派送紀錄']) assert.ok(view.find({ text }), text)
+  await view.press({ role: 'button', text: '重試' })
+  assert.deepEqual(asked, [{ projectId: 1, cardId: 9, action: 'retry' }])
+  assert.equal(view.findAll({ role: 'button', text: '開啟工作區' }).length, 2)
+  await view.press({ role: 'button', text: 'English' })
+  assert.ok(view.find({ text: 'Waiting for #7 in the same batch.' }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
 test('host status is refreshed while Settings is open, never while it is closed', async () => {
   const originalSet = globalThis.setInterval
   const originalClear = globalThis.clearInterval

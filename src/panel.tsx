@@ -36,6 +36,7 @@ import { canAssign, canStart, isMine, type ManualCard, DEFAULT_SERVER, validPoll
 import type {
   AgentName,
   BoardProgress,
+  MergeView,
   Focus,
   HostView,
   ModelOption,
@@ -340,7 +341,8 @@ function ManualActions(current: PanelState, project: QueueProject, card: QueueCa
   const disabled = Boolean(read(busy)) || current.connection.state !== 'ok'
   if (mine && read(confirmAction) === release) {
     return <Callout tone="warning" title={t('解除這張卡片的指派？', 'Release this card?')}>
-      <Text size="xs">{t('將使用共用 API Key 解除你的認領。其他人可接手，卡片留在原列表。', 'Use the shared API key to release your claim. Others can take over. The list stays the same.')}</Text>
+      <Text size="xs">{t('將使用共用 API Key 解除你的認領。其他人可接手，卡片留在原列表。', 'Use the shared API key to release your claim. Others can take over. The list stays the same.')}{project.settings.autoStart
+        ? t('自動開工已開啟，等候閒置時間後會重新派給 agent。', ' Automatic assignment is on, so an agent gets it again after the idle time.') : ''}</Text>
       <Row wrap gap="xs">
         <Button size="sm" variant="ghost" onPress={() => set(confirmAction, null)}>{t('取消', 'Cancel')}</Button>
         <Button size="sm" tone="danger" disabled={disabled} onPress={() => {
@@ -611,7 +613,7 @@ function BoardRow(card: BoardProgress) {
 
 function DispatchInfo(run: RunView) {
   const time = (at: number) => new Date(at).toLocaleString(panelLocale() !== 'zh-TW' ? 'en' : 'zh-TW')
-  const origin = run.botStatus ? 'Bot' : run.batchId ? t('整批規劃', 'Batch') + ' ' + run.batchId : t('單張任務', 'Single task')
+  const origin = run.merge ? 'PR' : run.botStatus ? 'Bot' : run.batchId ? t('整批規劃', 'Batch') + ' ' + run.batchId : t('單張任務', 'Single task')
   return <Stack gap="xs">
     <Row gap="xs" align="center" wrap>
       <Badge>{origin}</Badge>
@@ -646,6 +648,51 @@ function BatchActions(run: RunView, board?: BoardProgress) {
       }}>{t('已確認停工，接續批次', 'Confirm stopped and resume')}</Button>
     </Row>
   </Callout>
+}
+
+function mergeAction(job: { projectId: number; cardId: number }, action: 'retry' | 'dismiss') {
+  void act('merge', () => plugin.request('fixly.merge', { projectId: job.projectId, cardId: job.cardId, action }, { timeoutMs: 120_000 }))
+}
+
+/** A done card still waiting for its pull request. */
+function MergeRow(job: MergeView) {
+  return <Box key={`merge-${job.projectId}-${job.cardId}`} border radius="md" padding="sm">
+    <Stack gap="xs">
+      <Text weight="medium">{[cardNumber(job.key, job.cardId), job.title].filter(Boolean).join(' · ')}</Text>
+      <Row gap="xs" wrap align="center">
+        {job.failed ? <Badge tone="danger">{t('PR 沒有開始', 'Pull request not started')}</Badge> : <Badge>{t('等待建立 PR', 'Waiting for pull request')}</Badge>}
+      </Row>
+      <Text muted size="xs">{diagnostic(job.reason)}</Text>
+      <Row gap="xs" wrap>
+        {job.failed ? <Button size="sm" disabled={Boolean(read(busy))} onPress={() => mergeAction(job, 'retry')}>{t('重試', 'Retry')}</Button> : null}
+        <Button size="sm" variant="ghost" icon="close" disabled={Boolean(read(busy))} onPress={() => mergeAction(job, 'dismiss')}>{t('不合併這張', 'Skip this card')}</Button>
+      </Row>
+    </Stack>
+  </Box>
+}
+
+/** An agent reviewing and merging. Whether it merged is on the card: the plugin cannot see GitHub. */
+function MergeRunRow(run: RunView) {
+  const ended = run.state === 'done'
+  return <Box key={`merge-run-${run.projectId}-${run.cardId}`} border radius="md" padding="sm">
+    <Stack gap="xs">
+      <Text weight="medium">{[cardNumber(run.key, run.cardId), run.title].filter(Boolean).join(' · ')}</Text>
+      <Row gap="xs" wrap align="center">
+        {ended ? <Badge tone="warning">{t('已結束，請看卡片結果', 'Ended · see the card')}</Badge>
+          : run.state === 'blocked' || run.state === 'waiting' ? <Badge tone={runLabels()[run.state].tone}>{runLabels()[run.state].text}</Badge>
+          : <Badge tone="accent">{t('審閱與合併中', 'Reviewing and merging')}</Badge>}
+        <Text muted size="xs">{run.agent + (run.choice ? ` · ${run.choice}` : '')}</Text>
+      </Row>
+      {run.merge!.length > 1 ? <Text muted size="xs">{t(`同一個 PR 共 ${run.merge!.length} 張卡片`, `${run.merge!.length} cards in one pull request`)}</Text> : null}
+      {DispatchInfo(run)}
+      <Row gap="xs" wrap>
+        <Button size="sm" icon="folder" onPress={() => void act('open', () => plugin.request('fixly.openWorkspace', { projectId: run.projectId, cardId: run.cardId, merge: true }))}>{t('開啟工作區', 'Open workspace')}</Button>
+        <Button size="sm" variant="ghost" icon="open-external" onPress={() => openInFixly(run.url)}>{t('在 Fixly 開啟', 'Open in Fixly')}</Button>
+        {ended ? <Button size="sm" variant="ghost" disabled={Boolean(read(busy))} onPress={() => mergeAction(run, 'retry')}>{t('再跑一次', 'Run again')}</Button> : null}
+        {ended ? <Button size="sm" variant="ghost" icon="close" onPress={() => void act('forget', () => plugin.request('fixly.forgetRun', { projectId: run.projectId, cardId: run.cardId, merge: true }))}>{t('移除紀錄', 'Remove from history')}</Button> : null}
+      </Row>
+    </Stack>
+  </Box>
 }
 
 function RunRow(run: RunView, board?: BoardProgress) {
@@ -728,7 +775,7 @@ function RunRow(run: RunView, board?: BoardProgress) {
 /** A Fixly card can have a local workspace as well. Show its actions and board status together. */
 function shownWork(current: PanelState, ids: Set<number> | null) {
   const key = (item: BoardProgress | RunView) => `${item.projectId}:${item.cardId}`
-  const runs = new Map(current.runs.filter(run => !ids || ids.has(run.projectId)).map(run => [key(run), run]))
+  const runs = new Map(current.runs.filter(run => !run.merge && (!ids || ids.has(run.projectId))).map(run => [key(run), run]))
   const board = (current.progress ?? []).filter(card => !ids || ids.has(card.projectId)).map(card => {
     const run = runs.get(key(card))
     runs.delete(key(card))
@@ -740,7 +787,9 @@ function shownWork(current: PanelState, ids: Set<number> | null) {
     return { card, run }
   })
   // Local dispatches do not move a card. Keep their workspace actions outside the board count.
-  return { board, review, history: [...runs.values()] }
+  const merging = current.runs.filter(run => run.merge && (!ids || ids.has(run.projectId)))
+  const merges = (current.merges ?? []).filter(job => !ids || ids.has(job.projectId))
+  return { board, review, merging, merges, history: [...runs.values()] }
 }
 
 function ReviewTab(cards: ReturnType<typeof shownWork>['review']) {
@@ -759,7 +808,7 @@ function ReviewTab(cards: ReturnType<typeof shownWork>['review']) {
 }
 
 function RunsTab(work: ReturnType<typeof shownWork>) {
-  if (!work.board.length && !work.history.length) {
+  if (!work.board.length && !work.history.length && !work.merging.length && !work.merges.length) {
     return <EmptyState icon="agent" title={t('目前沒有處理中的卡片', 'No cards in progress')} description={t('卡片移到看板的處理中列表後會顯示在這裡。', 'Cards appear here when they move to an in-progress list.')} />
   }
   const active = work.board.filter(({ card }) => !card.blockedReason)
@@ -770,6 +819,9 @@ function RunsTab(work: ReturnType<typeof shownWork>) {
       {blocked.length ? <Heading level={3}>{t('受阻待確認', 'Blocked for review')} · {blocked.length}</Heading> : null}
       {blocked.length ? <Text size="xs" muted>{t('若修正完成、只剩人工驗證，請原負責人附上步驟送待驗收。已實測失敗的部分仍須修正。', 'If only human testing remains, ask the assignee to submit with test steps. Failed checks still need fixes.')}</Text> : null}
       {blocked.map(({ card, run }) => run ? RunRow(run, card) : BoardRow(card))}
+      {work.merging.length || work.merges.length ? <Heading level={3}>{t('已完成，PR 審閱與合併', 'Done · pull request review and merge')}</Heading> : null}
+      {work.merges.map(MergeRow)}
+      {work.merging.map(MergeRunRow)}
       {work.history.length ? <Heading level={3}>{t('其他派送紀錄', 'Other dispatches')}</Heading> : null}
       {work.history.map(run => RunRow(run))}
     </Stack>
@@ -1135,6 +1187,13 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
           <Text size="sm">{t('如果 Orca 的 agent 參數含有略過權限的選項，卡片裡回報者寫的內容可能讓 agent 在你的電腦上直接執行指令。', 'If Orca allows permission bypass, instructions in a card could make the agent run commands on your computer.')}</Text>
         </Callout>
       ) : null}
+      {!settings.bot ? <Switch
+        label={t('卡片完成後自動開 PR，由另一個 AI 審閱並合併到主要分支', 'When a card is done, open a pull request, have another AI review it and merge it')}
+        checked={settings.merge === true}
+        disabled={working}
+        onChange={(checked) => changeProject(project.projectId, { merge: checked })}
+      /> : null}
+      {settings.merge ? <Text muted size="xs">{t('處理卡片的 agent 會推送自己的工作分支。審閱沒通過或檢查失敗時不會合併，原因寫在卡片上。合併後不會自動部署。執行 agent 的主機要先登入 GitHub CLI（gh）。', 'Card agents push their own work branch. Nothing merges if the review or a check fails, and the card says why. Merging does not deploy. Sign in to the GitHub CLI (gh) on the agent host first.')}</Text> : null}
       {settings.bot ? <Switch
         label={t('每日請負責 Bot 唯讀巡檢待追蹤卡片', 'Daily read-only exception review by the lead bot')}
         checked={settings.dailyReview === true}

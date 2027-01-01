@@ -45,3 +45,17 @@ test('malformed batch preferences never silently change the route or save an inv
     assert.equal(applyChange(original, {maxWaitMinutes}).ok, false)
   assert.equal(original.collectSeconds, 600)
 })
+
+test('automatic merging is off until chosen, kept across restarts and never combined with a bot', () => {
+  const fresh = defaultProjectSettings()
+  assert.ok(!fresh.merge && !readSettings({ merge: 'yes' }).merge)
+  const on = applyChange(fresh, { merge: true })
+  if (!on.ok) throw Error(on.reason)
+  assert.equal(readSettings(on.settings).merge, true)
+  const bot = { lead: '11111111-2222-3333-4444-555555555555', mode: 'single', members: [] }
+  const routed = applyChange(on.settings, { bot })
+  if (!routed.ok) throw Error(routed.reason)
+  assert.ok(!routed.settings.merge)
+  assert.equal(applyChange(routed.settings, { merge: true }).ok, false)
+  assert.ok(!readSettings({ merge: true, bot }).merge)
+})
