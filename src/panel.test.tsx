@@ -620,6 +620,37 @@ test('lists each Fixly project with its role, cards and own settings in the 專�
   assert.deepEqual(view.refusals, [])
 })
 
+test('the 專案 tab lists only the project chosen in 顯示專案, opened', async () => {
+  const titles = () => view!.findAll({ type: 'Collapsible' }).map((item) => item.props.title)
+  const state = twoProjects()
+  const other = { ...state.projects[0]!, projectId: 2, name: '其他專案', orcaProjectKey: null, orcaProjectLabel: null, cards: [] }
+  const { host, changes } = settingsHost({ ...state, projects: [...state.projects, other] })
+  view = await mount(panel, { host, persisted: { plugin: { tab: 'projects', view: 'all', openProject: null } } })
+  assert.deepEqual(titles(), ['Fixly Web', 'ShopWeb', '其他專案'])
+
+  await view.select({ label: '顯示專案' }, '3')
+  assert.deepEqual(titles(), ['ShopWeb'])
+  assert.equal(view.valueOf({ label: '處理卡片的 agent' }), 'codex')
+  await view.toggle({ label: '新卡片自動交給 agent' })
+  assert.deepEqual(changes, [{ projectId: 3, change: { autoStart: true } }])
+
+  await view.select({ label: '顯示專案' }, '1')
+  assert.deepEqual(titles(), ['Fixly Web'])
+  assert.equal(view.valueOf({ label: '處理卡片的 agent' }), 'claude')
+
+  // Projects without an Orca project are linked from here.
+  await view.select({ label: '顯示專案' }, 'all')
+  assert.deepEqual(titles(), ['Fixly Web', 'ShopWeb', '其他專案'])
+  assert.deepEqual(view.errors, [])
+})
+
+test('the 專案 tab lists every project while 顯示專案 is hidden, whatever was chosen before', async () => {
+  const { host } = settingsHost(sampleState())
+  view = await mount(panel, { host, persisted: { plugin: { tab: 'projects', view: '1' } } })
+  assert.equal(view.find({ label: '顯示專案' }), null)
+  assert.deepEqual(view.findAll({ type: 'Collapsible' }).map((item) => item.props.title), ['Fixly Web', '其他專案'])
+})
+
 test('chooses a lead and distinct teammates, exposes bot permissions and returns to agent settings', async () => {
   const { host, changes } = settingsHost(sampleState({ bots: [
     { id: 'lead', name: 'Lead', paused: false }, { id: 'peer', name: 'Reviewer', paused: false }

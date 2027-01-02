@@ -74,7 +74,7 @@ const tab = atom('tab', 'queue', { persist: 'plugin' })
 const TABS = new Set(['queue', 'runs', 'review', 'projects'])
 /** The connection and MCP settings are open in place of the tabs (the gear button); remembered like the tab. */
 const settingsOpen = atom('settingsOpen', false, { persist: 'plugin' })
-/** The Fixly project open in the 專案 tab: 0 opens the first one, null none. */
+/** The Fixly project open in the 專案 tab: 0 or one not listed opens the first one, null none. */
 const openProject = atom<number | null>('openProject', 0, { persist: 'plugin' })
 const notice = atom<{ ok: boolean; text: string } | null>(null)
 /** The action in progress, so a second press waits for the first. */
@@ -470,9 +470,14 @@ function CardRow(current: PanelState, project: QueueProject, card: QueueCard, di
   )
 }
 
+/** With fewer than two mapped projects there is no 顯示專案 to choose from. */
+function hasPicker(current: PanelState): boolean {
+  return current.projects.filter((project) => project.orcaProjectKey).length > 1
+}
+
 function ProjectPicker(current: PanelState) {
+  if (!hasPicker(current)) return null
   const mapped = current.projects.filter((project) => project.orcaProjectKey)
-  if (mapped.length < 2) return null
   const focused = read(focus)
   const options = [
     { value: VIEW_AUTO, label: focused?.label ? t(`跟隨目前工作區（${focused.label}）`, `Follow current workspace (${focused.label})`) : t('跟隨目前工作區', 'Follow current workspace') },
@@ -485,7 +490,7 @@ function ProjectPicker(current: PanelState) {
       label={t('顯示專案', 'Show projects')}
       value={options.some((option) => option.value === choice) ? choice : VIEW_ALL}
       options={options}
-      onChange={(value) => set(view, value)}
+      onChange={(value) => { set(view, value); set(openProject, 0) }}
     />
   )
 }
@@ -1236,11 +1241,14 @@ function ProjectSettingsView(current: PanelState, project: QueueProject, working
   )
 }
 
-/** Each Fixly project this account belongs to, with its own settings, and the settings every project shares. */
+/** The Fixly projects 顯示專案 shows, each with its own settings, and the settings every project shares. */
 function ProjectsTab(current: PanelState) {
   const working = Boolean(read(busy))
+  // Without the picker nothing could bring the other projects back, so list them all.
+  const { ids } = hasPicker(current) ? shownProjects(current) : { ids: null }
+  const projects = current.projects.filter((project) => !ids || ids.has(project.projectId))
   const chosen = read(openProject)
-  const opened = chosen === 0 ? (current.projects[0]?.projectId ?? null) : chosen
+  const opened = chosen === null || projects.some((project) => project.projectId === chosen) ? chosen : (projects[0]?.projectId ?? null)
   return (
     <Stack gap="md">
       <Heading level={3}>{t('共用設定', 'Shared settings')}</Heading>
@@ -1270,7 +1278,8 @@ function ProjectsTab(current: PanelState) {
       ) : (
         <Stack gap="sm">
           <Text muted size="sm">{t('為每個專案選擇要在哪個 Orca 專案處理（選「不處理」就不會列出它的卡片），以及處理它的 agent。Git 專案會為每張卡片開新的分支與工作區；資料夾專案會直接在資料夾內處理，一次只處理一張。', 'Choose an Orca project and agent per Fixly project. Skip hides its cards. Git projects get a branch and workspace per card. Folder projects run in place, one card at a time.')}</Text>
-          {current.projects.map((project) => (
+          {ids ? <Text muted size="sm">{t('只列出上方「顯示專案」選擇的專案。要設定其他專案，請選「全部專案」。', 'Only the projects chosen in Show projects above. Choose All projects to set up the others.')}</Text> : null}
+          {projects.map((project) => (
             <Collapsible
               key={`project-settings-${project.projectId}`}
               title={project.name}

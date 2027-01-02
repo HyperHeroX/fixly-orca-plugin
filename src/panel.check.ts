@@ -186,6 +186,11 @@ export default defineCheck({
     requests: { 'fixly.state': () => twoProjects },
     persisted: { plugin: { tab: 'projects', openProject: 3 } }
   },
+  /** 顯示專案 set to one project: the 專案 tab lists only that one. */
+  projectTabChosen: {
+    requests: { 'fixly.state': () => twoProjects },
+    persisted: { plugin: { tab: 'projects', view: '3' } }
+  },
   /** The gear button's view: only the address, the token and the hosts' Fixly MCP. */
   settings: {
     requests: { 'fixly.state': () => connected },
